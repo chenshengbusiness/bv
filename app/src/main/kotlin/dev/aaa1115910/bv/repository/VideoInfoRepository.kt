@@ -9,6 +9,8 @@ import dev.aaa1115910.bv.util.formatHourMinSec
 import dev.aaa1115910.bv.util.toWanString
 import dev.aaa1115910.bv.viewmodel.video.VideoDetailState
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.koin.core.annotation.Single
@@ -24,19 +26,14 @@ class VideoInfoRepository(private val videoDetailRepository: VideoDetailReposito
     val videoList = _videoList.asStateFlow()
     val videoDetailState = _videoDetailState.asStateFlow()
 
-    suspend fun updateUgcPages(preferApiType: ApiType = ApiType.Web) {
-        _videoList.update { oldList ->
-            oldList.map { item ->
-                val pages =
-                    videoDetailRepository.getUgcPages(aid = item.aid, preferApiType = preferApiType)
-                if (pages.size > 1) {
-                    item.copy(
-                        ugcPages = pages,
-                    )
-                } else {
-                    item
-                }
-            }
+    suspend fun updateUgcPages(aid: Long, preferApiType: ApiType = ApiType.Web) {
+        if (_videoList.value.none { it.aid == aid && it.ugcPages == null }) return
+        // Fetch outside StateFlow.update: its lambda can run more than once on contention.
+        // Only the playing video's pages are needed; do not scan the entire dynamic feed.
+        val pages = videoDetailRepository.getUgcPages(aid, preferApiType)
+        currentCoroutineContext().ensureActive()
+        _videoList.update { list ->
+            list.map { if (it.aid == aid) it.copy(ugcPages = pages) else it }
         }
     }
 
@@ -71,6 +68,7 @@ class VideoInfoRepository(private val videoDetailRepository: VideoDetailReposito
             ugcSeason = videoDetail.ugcSeason,
         )
 
+        currentCoroutineContext().ensureActive()
         _videoDetailState.update { videoDetailState }
     }
 
@@ -78,8 +76,11 @@ class VideoInfoRepository(private val videoDetailRepository: VideoDetailReposito
         _videoList.update { videoListItem }
     }
 
-    fun updateHistory(progress: Int, lastPlayedCid: Long) {
-        _videoDetailState.update { it?.copy(lastPlayedCid = lastPlayedCid, lastPlayedTime = progress) }
+    fun updateHistory(progress: Int, lastPlayedCid: Long, aid: Long? = null) {
+        _videoDetailState.update {
+            if (aid != null && it?.aid != aid) it
+            else it?.copy(lastPlayedCid = lastPlayedCid, lastPlayedTime = progress)
+        }
     }
 
     fun reset(){

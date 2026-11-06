@@ -1,13 +1,16 @@
 package dev.aaa1115910.bv.component.controllers
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -16,10 +19,13 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -28,11 +34,11 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.Surface
-import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import dev.aaa1115910.biliapi.entity.video.Subtitle
 import dev.aaa1115910.bv.BuildConfig
@@ -102,12 +108,19 @@ fun VideoPlayerController(
     onRelatedVideoClicked: (VideoCardData) -> Unit,
     playNextCountdown: Int = -1,
     onCancelPlayNext: () -> Unit = {},
+    preparingNext: Boolean = false,
 
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val logger = KotlinLogging.logger {}
+    var exitingAfterCancel by remember { mutableStateOf(false) }
+    // 取消后也保持黑幕直到退出，避免 VM 清状态到 Activity 关闭之间闪回旧画面。
+    val showPlayNextOverlay = preparingNext || playNextCountdown > 0 || exitingAfterCancel
+    val currentShowPlayNextOverlay by rememberUpdatedState(showPlayNextOverlay)
+    val controllerFocusRequester = remember { FocusRequester() }
+    val blockedTransitionKeys = remember { mutableSetOf<Int>() }
 
     var showListController by remember { mutableStateOf(false) }
     var showMenuController by remember { mutableStateOf(false) }
@@ -126,6 +139,24 @@ fun VideoPlayerController(
     var hideInfoSeekControllerCountdown: Job? by remember { mutableStateOf(null) }
     val customShortcutToggleMemory = remember { PlayerCustomShortcutToggleMemory() }
 
+    // 由 ControllerVideoInfo 注入的「功能区 FocusRequester」,让我们能在外部把焦点跳到功能区。
+    val buttonsFocusRequesterHolder = remember { mutableStateOf<FocusRequester?>(null) }
+    // DPad 下键时,ControllerVideoInfo 内部 LaunchedEffect 会先在控制条出现时把默认焦点设到进度条;
+    // 我们需要延后一拍再跳到功能区,实现"下键直达功能区"的语义。
+    val pendingFocusToButtons = remember { mutableStateOf(false) }
+
+    // 消费 pendingFocusToButtons:延时 120ms 等控制条/默认焦点就绪后,跳到功能区。
+    LaunchedEffect(pendingFocusToButtons.value, showPlayNextOverlay) {
+        if (!pendingFocusToButtons.value || showPlayNextOverlay) return@LaunchedEffect
+        delay(120)
+        try {
+            buttonsFocusRequesterHolder.value?.requestFocus()
+        } catch (_: IllegalStateException) {
+            // 控制条已隐藏或 FocusRequester 尚未 attach,忽略
+        }
+        pendingFocusToButtons.value = false
+    }
+
     fun calCoefficient(): Int {
         return if (System.currentTimeMillis() - lastSeekChangeTime < 200) {
             seekChangeCount++
@@ -137,6 +168,22 @@ fun VideoPlayerController(
     }
 
     var wasPlayingBeforeSeek by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showPlayNextOverlay) {
+        if (!showPlayNextOverlay) return@LaunchedEffect
+        seekCountdown?.cancel()
+        hideInfoSeekControllerCountdown?.cancel()
+        isSeeking = false
+        wasPlayingBeforeSeek = false
+        showListController = false
+        showMenuController = false
+        showInfoSeekController = false
+        showRelatedVideosController = false
+        pendingFocusToButtons.value = false
+        buttonsFocusRequesterHolder.value = null
+        // 普通控制器已移除，让返回键和所有遥控器按键统一经过根节点。
+        controllerFocusRequester.requestFocus()
+    }
 
     fun onTimeForward() {
         if (!isSeeking) {
@@ -167,6 +214,7 @@ fun VideoPlayerController(
         seekCountdown?.cancel()
         seekCountdown = scope.launch {
             delay(1000)
+            if (currentShowPlayNextOverlay) return@launch
 
             onGoTime(goTime)
             if (wasPlayingBeforeSeek) onPlay()
@@ -417,7 +465,33 @@ fun VideoPlayerController(
         return executeCustomShortcut(keyCode, shortcut.action)
     }
 
+    fun cancelPlayNextAndExit() {
+        if (exitingAfterCancel) return
+        exitingAfterCancel = true
+        onCancelPlayNext()
+        onExit()
+    }
+
     fun handleKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.nativeKeyEvent.keyCode
+        if (showPlayNextOverlay) {
+            if (event.type == KeyEventType.KeyDown) {
+                blockedTransitionKeys.add(keyCode)
+                if (event.key == Key.Back && event.nativeKeyEvent.repeatCount == 0) {
+                    cancelPlayNextAndExit()
+                }
+            } else if (event.type == KeyEventType.KeyUp) {
+                blockedTransitionKeys.remove(keyCode)
+            }
+            // 包括自定义快捷键和媒体键；不能在准备期间播放、seek 或打开菜单。
+            return true
+        }
+        // 倒计时中按住确认/方向键，跨过开播边界松开时也不能触发旧动作。
+        if (keyCode in blockedTransitionKeys) {
+            if (event.type == KeyEventType.KeyUp) blockedTransitionKeys.remove(keyCode)
+            return true
+        }
+
         // 中键需要区分短按和长按
         val isConfirmKey =
             event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.Spacebar
@@ -434,11 +508,6 @@ fun VideoPlayerController(
 
         when (event.key) {
             Key.Back -> {
-                if (playNextCountdown > 0) {
-                    onCancelPlayNext()
-                    onExit()
-                    return true
-                }
                 if (showClickableControllers) {
                     showMenuController = false
                     showListController = false
@@ -510,6 +579,10 @@ fun VideoPlayerController(
 
                 Key.DirectionDown -> {
                     showInfoSeekController = true
+                    // 控制条出现后,LaunchedEffect 会把默认焦点设到「进度条」;
+                    // 这里标记一下,等控制条就绪后把焦点二次跳到「功能区」,
+                    // 实现"播放中按 DPad 下键,焦点直达功能区"的语义。
+                    pendingFocusToButtons.value = true
                     return true
                 }
 
@@ -533,11 +606,11 @@ fun VideoPlayerController(
 
     Box(
         modifier = modifier
+            .fillMaxSize()
             .background(Color.Black)
-            .focusable()
             .onPreviewKeyEvent { event ->
                 // 重置 info 控制器的隐藏倒计时 (只要有按键活动就重置)
-                if (showInfoSeekController) {
+                if (showInfoSeekController && !showPlayNextOverlay) {
                     hideInfoSeekControllerCountdown?.cancel()
                     hideInfoSeekControllerCountdown = scope.launch {
                         delay(5000)
@@ -547,8 +620,19 @@ fun VideoPlayerController(
                 // 调用分离出去的处理函数
                 handleKeyEvent(event)
             }
+            .focusRequester(controllerFocusRequester)
+            .focusable()
     ) {
+        // 保留播放器 Surface 在底层准备首帧，切换页之外的提示和菜单不参与绘制。
         content()
+        if (showPlayNextOverlay) {
+            PlayNextCountdownOverlay(
+                seconds = playNextCountdown,
+                nextVideoTitle = uiState.nextVideoTitle,
+                onCancel = { cancelPlayNextAndExit() }
+            )
+            return@Box
+        }
         if (BuildConfig.DEBUG) {
             Box(
                 modifier = Modifier
@@ -579,14 +663,16 @@ fun VideoPlayerController(
             showBackToStart = uiState.showBackToStart,
             showSkipToNextEp = uiState.showSkipToNextEp,
             showPreviewTip = uiState.showPreviewTip,
-            playNextCountdown = uiState.playNextCountdown,
+            playNextCountdown = playNextCountdown,
+            preparingNext = preparingNext,
             nextVideoTitle = uiState.nextVideoTitle,
             showNextVideoPreview = uiState.showNextVideoPreview,
             nextVideoCover = uiState.nextVideoCover,
         )
 
         PlayStateTips(
-            isPlaying = uiState.playerState == PlayerState.Playing,
+            // Ended 到 preparingNext 之间也不短暂闪现暂停图标。
+            isPlaying = uiState.playerState == PlayerState.Playing || uiState.playerState == PlayerState.Ended,
             isBuffering = uiState.isBuffering,
             isError = uiState.playerState is PlayerState.Error,
             errorMessage = (uiState.playerState as? PlayerState.Error)?.message,
@@ -646,7 +732,8 @@ fun VideoPlayerController(
                 )
             },
             onToggleLoop = onToggleLoop,
-            onGoToUpPage = onGoToUpPage
+            onGoToUpPage = onGoToUpPage,
+            onButtonsFocusRequesterChanged = { fr -> buttonsFocusRequesterHolder.value = fr }
         )
 
         VideoListController(
@@ -705,15 +792,6 @@ fun VideoPlayerController(
                 onSubtitleSettingChange(SubtitleSettingAction.SetBottomPadding(padding))
             }
         )
-        if (playNextCountdown > 0) {
-            PlayNextCountdownOverlay(
-                seconds = playNextCountdown,
-                onCancel = {
-                    onCancelPlayNext()
-                    onExit()
-                }
-            )
-        }
     }
 }
 
@@ -721,44 +799,43 @@ fun VideoPlayerController(
 fun PlayNextCountdownOverlay(
     modifier: Modifier = Modifier,
     seconds: Int,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    nextVideoTitle: String = "",
 ) {
+    BackHandler(onBack = onCancel)
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.6f)),
+            .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
-        Surface(
-            colors = SurfaceDefaults.colors(
-                containerColor = Color.Black.copy(alpha = 0.5f)
-            ),
-            shape = MaterialTheme.shapes.large,
-            modifier = Modifier.padding(32.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.8f)
+                .padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Text(
-                    text = "即将播放下一集",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Color.White
-                )
+            Text(
+                text = nextVideoTitle,
+                style = MaterialTheme.typography.headlineMedium,
+                color = Color.White,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
 
-                Text(
-                    text = seconds.toString(),
-                    style = MaterialTheme.typography.displayLarge.copy(fontSize = 72.sp),
-                    color = MaterialTheme.colorScheme.primary
-                )
+            Text(
+                text = if (seconds > 0) "$seconds 秒后播放" else "正在准备下一条",
+                style = MaterialTheme.typography.titleLarge,
+                color = Color.White
+            )
 
-                Text(
-                    text = "按 [返回键] 取消并退出",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.7f)
-                )
-            }
+            Text(
+                text = "按 [返回键] 取消并退出",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.7f)
+            )
         }
     }
 }

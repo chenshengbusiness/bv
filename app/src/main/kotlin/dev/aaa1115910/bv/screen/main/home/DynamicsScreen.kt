@@ -12,6 +12,13 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.tv.material3.OutlinedButton
+import dev.aaa1115910.biliapi.entity.PlaybackAccess
+import dev.aaa1115910.biliapi.entity.user.isChargingBadge
+import dev.aaa1115910.bv.tv.component.TvAlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -44,6 +51,12 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 
+private data class ChargingVideoConfirmation(
+    val video: DynamicVideo,
+    val detailOnly: Boolean,
+    val access: PlaybackAccess
+)
+
 @Composable
 fun DynamicsScreen(
     modifier: Modifier = Modifier,
@@ -55,17 +68,63 @@ fun DynamicsScreen(
     val context = LocalContext.current
     val focusRequesterMap = remember { mutableMapOf<Long, FocusRequester>() }
 
-    val onClickVideo: (DynamicVideo) -> Unit = { dynamic ->
-        val time = dynamic.pubTime ?: ""
+    var checkingAccess by remember { mutableStateOf(false) }
+    var pendingConfirmation by remember { mutableStateOf<ChargingVideoConfirmation?>(null) }
+    val navigate: (DynamicVideo, Boolean) -> Unit = { dynamic, detailOnly ->
+        val time = dynamic.pubTime.orEmpty()
         val isToday = time.contains("刚刚") || time.contains("分钟前") || time.contains("小时前") || time.contains("今天")
-        if (isToday) {
-            dynamicViewModel.playTodayVideos(dynamic)
-        }
+        if (isToday && !detailOnly) dynamicViewModel.playTodayVideos(dynamic)
         VideoInfoActivity.actionStart(
             context = context,
+            fromController = detailOnly,
             aid = dynamic.aid,
             epid = dynamic.epid,
             proxyArea = ProxyArea.checkProxyArea(dynamic.title)
+        )
+    }
+    val onClickVideo: (DynamicVideo, Boolean) -> Unit = { dynamic, detailOnly ->
+        // 避免遥控器连击启动多个请求或多个页面；仅点击收费候选才查询。
+        if (!checkingAccess && pendingConfirmation == null) {
+            checkingAccess = true
+            scope.launch {
+                try {
+                    if (dynamic.isChargingExclusive || isChargingBadge(dynamic.badge)) {
+                        "正在确认播放权限…".toast(context)
+                    }
+                    when (val access = dynamicViewModel.checkPlaybackAccess(dynamic)) {
+                        null, PlaybackAccess.Full -> navigate(dynamic, detailOnly)
+                        else -> pendingConfirmation = ChargingVideoConfirmation(dynamic, detailOnly, access)
+                    }
+                } finally {
+                    checkingAccess = false
+                }
+            }
+        }
+    }
+
+    pendingConfirmation?.let { pending ->
+        val cancelFocus = remember { FocusRequester() }
+        TvAlertDialog(
+            onDismissRequest = { pendingConfirmation = null },
+            title = { Text("播放权限提示") },
+            text = {
+                Text(if (pending.access == PlaybackAccess.Unknown)
+                    "无法确认播放权限，可能是网络异常或接口未提供权限信息。是否继续？"
+                else "需充电，当前仅可试看。是否继续？")
+            },
+            confirmButton = {
+                OutlinedButton(onClick = {
+                    pendingConfirmation = null
+                    navigate(pending.video, pending.detailOnly)
+                }) { Text("继续") }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    modifier = Modifier.focusRequester(cancelFocus),
+                    onClick = { pendingConfirmation = null }
+                ) { Text("取消") }
+                LaunchedEffect(Unit) { cancelFocus.requestFocus() }
+            }
         )
     }
 
@@ -132,21 +191,15 @@ fun DynamicsScreen(
                             upName = item.author,
                             timeString = (item.duration * 1000L).formatHourMinSec(),
                             pubTime = item.pubTime,
-                            badge = if (item.badge == "充电视频") item.badge else null
+                            badge = item.badge,
+                            isChargingExclusive = item.isChargingExclusive || isChargingBadge(item.badge)
                         )
                     },
-                    onClick = { onClickVideo(item) },
+                    onClick = { onClickVideo(item, false) },
                     onAddWatchLater = {
                         toViewViewModel.addToView(item.aid)
                     },
-                    onGoToDetailPage = {
-                        VideoInfoActivity.actionStart(
-                            context = context,
-                            fromController = true,
-                            aid = item.aid,
-                            epid = item.epid,
-                        )
-                    },
+                    onGoToDetailPage = { onClickVideo(item, true) },
                     onGoToUpPage = {
                         UpInfoActivity.actionStart(context, item.authorMid, item.author)
                     }

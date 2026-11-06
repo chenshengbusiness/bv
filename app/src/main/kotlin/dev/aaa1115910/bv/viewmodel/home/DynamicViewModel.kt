@@ -6,6 +6,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import dev.aaa1115910.biliapi.entity.user.DynamicVideo
+import dev.aaa1115910.biliapi.entity.user.isChargingBadge
+import dev.aaa1115910.biliapi.entity.PlaybackAccess
+import dev.aaa1115910.biliapi.repositories.AuthRepository
+import dev.aaa1115910.biliapi.repositories.VideoPlayRepository
+import dev.aaa1115910.biliapi.repositories.VideoDetailRepository
+import dev.aaa1115910.bv.entity.VideoListItem
+import kotlinx.coroutines.CancellationException
 import dev.aaa1115910.biliapi.http.entity.AuthFailureException
 import dev.aaa1115910.biliapi.repositories.UserRepository
 import dev.aaa1115910.bv.BVApp
@@ -27,7 +34,10 @@ import org.koin.android.annotation.KoinViewModel
 class DynamicViewModel(
     private val bvUserRepository: BvUserRepository,
     private val userRepository: UserRepository,
-    private val videoInfoRepository: VideoInfoRepository
+    private val videoInfoRepository: VideoInfoRepository,
+    private val videoPlayRepository: VideoPlayRepository,
+    private val videoDetailRepository: VideoDetailRepository,
+    private val authRepository: AuthRepository
 ) : ViewModel() {
     private val logger = KotlinLogging.logger {}
     val dynamicList = mutableStateListOf<DynamicVideo>()
@@ -112,20 +122,54 @@ class DynamicViewModel(
         videoInfoRepository.isTodayUpdatePlayMode = false
     }
 
+    /** 只读查询当前点击项；不初始化播放器，不更新播放列表，不缓存权限。 */
+    suspend fun checkPlaybackAccess(video: DynamicVideo): PlaybackAccess? =
+        checkDynamicPlaybackAccess(video) {
+            val account = Triple(authRepository.mid, authRepository.sessionData, authRepository.accessToken)
+            val api = Prefs.apiType
+            val data = withContext(Dispatchers.IO) {
+                val epid = video.epid
+                if (epid != null) {
+                    videoPlayRepository.getPgcPlayData(
+                        aid = video.aid, cid = video.cid.takeIf { it > 0 }, epid = epid,
+                        preferApiType = api
+                    )
+                } else {
+                    val cid = video.cid.takeIf { it > 0 }
+                        ?: videoDetailRepository.getUgcPages(video.aid, api).firstOrNull()?.cid
+                        ?: return@withContext null
+                    videoPlayRepository.getPlayData(video.aid, cid, api)
+                }
+            }
+            if (account != Triple(authRepository.mid, authRepository.sessionData, authRepository.accessToken)) {
+                PlaybackAccess.Unknown
+            } else {
+                data?.access ?: PlaybackAccess.Unknown
+            }
+        }
+
     fun playTodayVideos(startVideo: DynamicVideo) {
         val todayVideos = dynamicList.filter {
             val time = it.pubTime ?: ""
             time.contains("刚刚") || time.contains("分钟前") || time.contains("小时前") || time.contains("今天")
         }
-        val videoListItems = todayVideos.map {
-            dev.aaa1115910.bv.entity.VideoListItem(
-                aid = it.aid,
-                cid = it.cid,
-                title = it.title,
-                cover = it.cover
-            )
-        }
+        val videoListItems = todayVideos.map(VideoListItem::fromDynamicVideo)
         videoInfoRepository.updateVideoList(videoListItems)
         videoInfoRepository.isTodayUpdatePlayMode = true
+    }
+}
+
+/** null 表示普通视频无需预检；Unknown 与无权必须区分。 */
+internal suspend fun checkDynamicPlaybackAccess(
+    video: DynamicVideo,
+    query: suspend () -> PlaybackAccess
+): PlaybackAccess? {
+    if (!video.isChargingExclusive && !isChargingBadge(video.badge)) return null
+    return try {
+        query()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        PlaybackAccess.Unknown
     }
 }

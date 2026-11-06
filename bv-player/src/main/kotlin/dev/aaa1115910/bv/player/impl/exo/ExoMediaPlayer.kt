@@ -2,6 +2,9 @@ package dev.aaa1115910.bv.player.impl.exo
 
 import android.content.Context
 import androidx.annotation.OptIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -10,6 +13,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
+import dev.aaa1115910.bv.player.PreparationBufferBudget
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
@@ -28,6 +34,10 @@ class ExoMediaPlayer(
 ) : AbstractVideoPlayer(), Player.Listener {
     var mPlayer: ExoPlayer? = null
     protected var mMediaSource: MediaSource? = null
+    @Volatile private var preparingOnly = false
+    private val preparationBudget = PreparationBufferBudget()
+    var firstFrameRendered by mutableStateOf(false)
+        private set
 
     @OptIn(UnstableApi::class)
     private val dataSourceFactory =
@@ -76,17 +86,32 @@ class ExoMediaPlayer(
             )
         }
 
-        val loadControl = if (options.enableDynamicLoadControl) {
-            androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    120000,
-                    120000,
-                    2500,
-                    5000
-                )
-                .build()
-        } else {
-            androidx.media3.exoplayer.DefaultLoadControl()
+        val normalLoadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                if (options.enableDynamicLoadControl) 15_000 else DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                if (options.enableDynamicLoadControl) 45_000 else DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                2_500,
+                5_000
+            )
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(0, false)
+            .build()
+        val loadControl = object : LoadControl by normalLoadControl {
+            override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+                return preparationBudget.canLoad(
+                    preparingOnly, parameters.bufferedDurationUs,
+                    normalLoadControl.allocator.totalBytesAllocated
+                ) && normalLoadControl.shouldContinueLoading(parameters)
+            }
+
+            override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+                // A high bitrate source may hit the byte budget before the normal time threshold.
+                // Allow READY at that cap; the ViewModel still owns the five-second play gate.
+                return normalLoadControl.shouldStartPlayback(parameters) ||
+                    (preparingOnly && parameters.bufferedDurationUs > 0 &&
+                        normalLoadControl.allocator.totalBytesAllocated >= PreparationBufferBudget.MAX_BYTES)
+            }
         }
 
         mPlayer = ExoPlayer
@@ -128,11 +153,26 @@ class ExoMediaPlayer(
 
     @OptIn(UnstableApi::class)
     override fun prepare() {
-        mPlayer?.setMediaSource(mMediaSource!!)
+        prepareSource(preload = false)
+    }
+
+    override fun prepareForNext() {
+        prepareSource(preload = true)
+    }
+
+    private fun prepareSource(preload: Boolean) {
+        firstFrameRendered = false
+        preparingOnly = preload
+        mPlayer?.playWhenReady = false
+        mPlayer?.setMediaSource(requireNotNull(mMediaSource))
         mPlayer?.prepare()
     }
 
+    override val isReady: Boolean
+        get() = mPlayer?.playbackState == Player.STATE_READY
+
     override fun start() {
+        preparingOnly = false
         mPlayer?.play()
     }
 
@@ -145,7 +185,12 @@ class ExoMediaPlayer(
     }
 
     override fun reset() {
-        TODO("Not yet implemented")
+        firstFrameRendered = false
+        preparingOnly = false
+        mPlayer?.playWhenReady = false
+        mPlayer?.stop()
+        mPlayer?.clearMediaItems()
+        mMediaSource = null
     }
 
     override val isPlaying: Boolean
@@ -156,7 +201,11 @@ class ExoMediaPlayer(
     }
 
     override fun release() {
+        preparingOnly = false
+        mMediaSource = null
+        mPlayer?.removeListener(this)
         mPlayer?.release()
+        mPlayer = null
     }
 
     override val currentPosition: Long
@@ -167,7 +216,7 @@ class ExoMediaPlayer(
         get() = mPlayer?.bufferedPercentage ?: 0
 
     override fun setOptions() {
-        mPlayer?.playWhenReady = true
+        // Preparation is never an instruction to play. Only start() opens that gate.
     }
 
     override var speed: Float
@@ -231,6 +280,10 @@ class ExoMediaPlayer(
         get() = mPlayer?.videoSize?.width ?: 0
     override val videoHeight: Int
         get() = mPlayer?.videoSize?.height ?: 0
+
+    override fun onRenderedFirstFrame() {
+        firstFrameRendered = true
+    }
 
     override fun onPlayerError(error: PlaybackException) {
         mPlayerEventListener?.onError(error)

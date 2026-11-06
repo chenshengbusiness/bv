@@ -109,8 +109,13 @@ class VideoPlayerV3Activity : ComponentActivity() {
         WindowInsetsControllerCompat(window, window.decorView)
             .show(WindowInsetsCompat.Type.systemBars())
 
-        playerViewModel.videoPlayer?.pause()
-        playerViewModel.danmakuPlayer?.pause()
+        if (isFinishing) {
+            playerViewModel.detachPlayer()
+            playerViewModel.releaseDanmakuPlayer()
+        } else {
+            playerViewModel.videoPlayer?.pause()
+            playerViewModel.danmakuPlayer?.pause()
+        }
     }
 
     override fun onDestroy() {

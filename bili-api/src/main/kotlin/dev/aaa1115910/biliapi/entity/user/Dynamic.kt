@@ -66,13 +66,13 @@ data class DynamicVideo(
     val danmaku: Int,
     val pubTime: String? = null,
     val badge: String? = null,
+    val isChargingExclusive: Boolean = false,
 ) {
     companion object {
         fun fromDynamicVideoItem(item: dev.aaa1115910.biliapi.http.entity.dynamic.DynamicItem): DynamicVideo {
             val archive = item.modules.moduleDynamic.major!!.archive!!
             val author = item.modules.moduleAuthor
             val badgeText = archive.badge?.text
-            val filteredBadge = if (badgeText == "动态视频" || badgeText == "动态") null else badgeText
             return DynamicVideo(
                 aid = archive.aid.toLong(),
                 bvid = archive.bvid,
@@ -86,7 +86,8 @@ data class DynamicVideo(
                 play = convertStringPlayCountToNumberPlayCount(archive.stat.play),
                 danmaku = convertStringPlayCountToNumberPlayCount(archive.stat.danmaku),
                 pubTime = author.pubTime,
-                badge = filteredBadge
+                badge = badgeText,
+                isChargingExclusive = isChargingBadge(badgeText)
             )
         }
 
@@ -101,10 +102,13 @@ data class DynamicVideo(
             when (dynamic.moduleItemCase) {
                 ModuleDynamic.ModuleItemCase.DYN_ARCHIVE -> {
                     val archive = dynamic.dynArchive
+                    val badges = (archive.badgeList + archive.badgeCategoryList).map { it.text }
                     return DynamicVideo(
                         aid = archive.avid,
                         bvid = archive.bvid,
                         cid = archive.cid,
+                        epid = archive.episodeId.takeIf { it > 0 }?.toInt(),
+                        seasonId = archive.pgcSeasonId.takeIf { it > 0 }?.toInt(),
                         title = if (!isDynamicVideo) archive.title
                         else desc?.text?.replace("动态视频｜", "") ?: "",
                         cover = archive.cover,
@@ -114,12 +118,14 @@ data class DynamicVideo(
                         play = convertStringPlayCountToNumberPlayCount(archive.coverLeftText2),
                         danmaku = convertStringPlayCountToNumberPlayCount(archive.coverLeftText3),
                         pubTime = author.ptimeLabelText.substringBefore(" "),
-                        badge = null
+                        badge = badges.firstOrNull(::isChargingBadge) ?: badges.firstOrNull { it.isNotBlank() },
+                        isChargingExclusive = badges.any(::isChargingBadge)
                     )
                 }
 
                 ModuleDynamic.ModuleItemCase.DYN_PGC -> {
                     val pgc = dynamic.dynPgc
+                    val badges = (pgc.badgeList + pgc.badgeCategoryList).map { it.text }
                     return DynamicVideo(
                         aid = pgc.aid,
                         bvid = null,
@@ -134,7 +140,8 @@ data class DynamicVideo(
                         play = convertStringPlayCountToNumberPlayCount(pgc.coverLeftText2),
                         danmaku = convertStringPlayCountToNumberPlayCount(pgc.coverLeftText3),
                         pubTime = author.ptimeLabelText.substringBefore(" "),
-                        badge = null
+                        badge = badges.firstOrNull(::isChargingBadge) ?: badges.firstOrNull { it.isNotBlank() },
+                        isChargingExclusive = badges.any(::isChargingBadge)
                     )
                 }
 
@@ -143,6 +150,11 @@ data class DynamicVideo(
         }
     }
 }
+
+/** 仅识别收费角标文案，不从标题、can_play 或大会员状态推断权限。 */
+fun isChargingBadge(badge: String?): Boolean = badge?.trim() in setOf(
+    "充电专属", "充电视频", "充电专属视频", "充电专享", "充电专享视频"
+)
 
 private fun convertStringTimeToSeconds(time: String): Int {
     //部分稿件可能没有时长，Web 接口返回 NaN:NaN:NaN，App 接口返回空字符串

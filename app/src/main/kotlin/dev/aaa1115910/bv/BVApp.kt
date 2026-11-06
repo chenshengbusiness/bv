@@ -17,8 +17,15 @@ import dev.aaa1115910.biliapi.repositories.AuthRepository
 import dev.aaa1115910.biliapi.repositories.BiliApiModule
 import dev.aaa1115910.biliapi.repositories.ChannelRepository
 import dev.aaa1115910.bv.dao.AppDatabase
+import dev.aaa1115910.bv.repository.UserRepository
 import dev.aaa1115910.bv.util.LogCatcherUtil
 import dev.aaa1115910.bv.util.Prefs
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.koin.android.ext.koin.androidContext
 import org.koin.android.ext.koin.androidLogger
 import org.koin.core.KoinApplication
@@ -50,6 +57,9 @@ class BVApp : Application(), KoinComponent {
         fun getAppDatabase(context: Context = this.context) = AppDatabase.getDatabase(context)
     }
 
+    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val logger = KotlinLogging.logger { }
+
     override fun onCreate() {
         super.onCreate()
 
@@ -63,6 +73,16 @@ class BVApp : Application(), KoinComponent {
         initProxy()
 
         BiliHttpApi.init(buvid3 = Prefs.buvid3)
+        applicationScope.launch {
+            try {
+                get<UserRepository>().refreshUserInfo()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // Non-blocking startup: repository handles auth invalidation and retry backoff.
+                logger.info { "Startup user info refresh failed (${error::class.simpleName})" }
+            }
+        }
     }
 
     private fun initCoreLibraries() {

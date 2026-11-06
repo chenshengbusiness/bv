@@ -84,7 +84,8 @@ fun ControllerVideoInfo(
     onShowRelatedVideos: () -> Unit,
     onGoToVideoInfo: () -> Unit,
     onToggleLoop: () -> Unit,
-    onGoToUpPage: () -> Unit
+    onGoToUpPage: () -> Unit,
+    onButtonsFocusRequesterChanged: (FocusRequester) -> Unit = {}
 ) {
     Box(
         modifier = modifier.fillMaxSize()
@@ -130,7 +131,8 @@ fun ControllerVideoInfo(
                 onShowRelatedVideos = onShowRelatedVideos,
                 onGoToVideoInfo = onGoToVideoInfo,
                 onToggleLoop = onToggleLoop,
-                onGoToUpPage = onGoToUpPage
+                onGoToUpPage = onGoToUpPage,
+                onButtonsFocusRequesterChanged = onButtonsFocusRequesterChanged
             )
         }
     }
@@ -210,7 +212,8 @@ fun ControllerVideoInfoBottom(
     onShowRelatedVideos: () -> Unit,
     onGoToVideoInfo: () -> Unit,
     onToggleLoop: () -> Unit,
-    onGoToUpPage: () -> Unit
+    onGoToUpPage: () -> Unit,
+    onButtonsFocusRequesterChanged: (FocusRequester) -> Unit = {}
 ) {
     val seekFocusRequester = remember { FocusRequester() }
     val buttonsFocusRequester = remember { FocusRequester() }
@@ -221,11 +224,19 @@ fun ControllerVideoInfoBottom(
         if (show) {
             delay(50)
             try {
-                buttonsFocusRequester.requestFocus()
+                // 控制条出现时,默认焦点放在「进度条」。
+                // 播放中按 DPad 下/上/左/右 时,左/右直接调快退/快进;按下时由
+                // VideoPlayerController 二次跳到功能区,符合"下键直达功能区"的诉求。
+                seekFocusRequester.requestFocus()
             } catch (e: IllegalStateException) {
                 Log.d("ControllerVideoInfo", "requestFocus failed")
             }
         }
+    }
+    // 把功能区的 FocusRequester 一次性注入给外层,供 VideoPlayerController 二次跳转使用。
+    // 只在 buttonsFocusRequester 首次就绪时回调一次,避免重组时反复触发。
+    androidx.compose.runtime.LaunchedEffect(buttonsFocusRequester) {
+        onButtonsFocusRequesterChanged(buttonsFocusRequester)
     }
     Column(
         modifier = modifier

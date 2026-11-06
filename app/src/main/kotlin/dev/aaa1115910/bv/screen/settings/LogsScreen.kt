@@ -53,6 +53,7 @@ import dev.aaa1115910.bv.R
 import dev.aaa1115910.bv.network.HttpServer
 import dev.aaa1115910.bv.ui.theme.BVTheme
 import dev.aaa1115910.bv.util.LogCatcherUtil
+import dev.aaa1115910.bv.util.PlaybackDiagnostics
 import dev.aaa1115910.bv.util.swapList
 import dev.aaa1115910.bv.util.toast
 import io.github.g0dkar.qrcode.QRCode
@@ -81,7 +82,10 @@ fun LogsScreen(
 
     var fileQrImage by remember { mutableStateOf<ImageBitmap?>(null) }
     var serverQrImage by remember { mutableStateOf<ImageBitmap?>(null) }
+    var diagnosticsQrImage by remember { mutableStateOf<ImageBitmap?>(null) }
+    var diagnosticsTextLength by remember { mutableIntStateOf(0) }
     var isCreateFocused by remember { mutableStateOf(true) }
+    var isDiagnosticsFocused by remember { mutableStateOf(false) }
     var waitPortJob: Job? by remember { mutableStateOf(null) }
     var refreshLogsJob: Job? by remember { mutableStateOf(null) }
 
@@ -93,6 +97,18 @@ fun LogsScreen(
             QRCode(url).render().writeImage(output)
             val input = ByteArrayInputStream(output.toByteArray())
             fileQrImage = BitmapFactory.decodeStream(input).asImageBitmap()
+        }
+    }
+
+    val generateDiagnosticsQRCode = {
+        scope.launch(Dispatchers.IO) {
+            diagnosticsQrImage = null
+            val encoded = PlaybackDiagnostics.encodedReport()
+            diagnosticsTextLength = encoded.length
+            val output = ByteArrayOutputStream()
+            QRCode(encoded).render(margin = 2).writeImage(output)
+            val input = ByteArrayInputStream(output.toByteArray())
+            diagnosticsQrImage = BitmapFactory.decodeStream(input).asImageBitmap()
         }
     }
 
@@ -208,17 +224,28 @@ fun LogsScreen(
     LogsScreenContent(
         modifier = modifier,
         isCreateFocused = isCreateFocused,
+        isDiagnosticsFocused = isDiagnosticsFocused,
         serverAddress = "$host:$port",
         serverQrImage = serverQrImage,
         fileQrImage = fileQrImage,
+        diagnosticsQrImage = diagnosticsQrImage,
+        diagnosticsTextLength = diagnosticsTextLength,
         logs = logs,
         onFocusCreate = {
             isCreateFocused = true
+            isDiagnosticsFocused = false
             fileQrImage = null
             startWaitPortJobAndGenerateServerQr()
         },
+        onFocusDiagnostics = {
+            isCreateFocused = false
+            isDiagnosticsFocused = true
+            waitPortJob?.cancel()
+            generateDiagnosticsQRCode()
+        },
         onFocusLogFile = { file ->
             isCreateFocused = false
+            isDiagnosticsFocused = false
             waitPortJob?.cancel()
             currentSelectFile = file
             generateFileQRCode()
@@ -227,6 +254,10 @@ fun LogsScreen(
             LogCatcherUtil.logLogcat(manual = true)
             "Log created".toast(context)
             updateLogs()
+        },
+        onClickDiagnostics = {
+            generateDiagnosticsQRCode()
+            "Playback diagnostics refreshed".toast(context)
         }
     )
 }
@@ -235,13 +266,18 @@ fun LogsScreen(
 fun LogsScreenContent(
     modifier: Modifier = Modifier,
     isCreateFocused: Boolean,
+    isDiagnosticsFocused: Boolean,
     serverAddress: String,
     serverQrImage: ImageBitmap?,
     fileQrImage: ImageBitmap?,
+    diagnosticsQrImage: ImageBitmap?,
+    diagnosticsTextLength: Int,
     logs: List<File>,
     onFocusCreate: () -> Unit,
+    onFocusDiagnostics: () -> Unit,
     onFocusLogFile: (File) -> Unit,
-    onClickCreateLog: () -> Unit
+    onClickCreateLog: () -> Unit,
+    onClickDiagnostics: () -> Unit
 ) {
     val focusRequester = remember { FocusRequester() }
 
@@ -290,6 +326,12 @@ fun LogsScreenContent(
                             onClick = onClickCreateLog
                         )
                     }
+                    item {
+                        DiagnosticsItem(
+                            onFocus = onFocusDiagnostics,
+                            onClick = onClickDiagnostics
+                        )
+                    }
                     items(items = logs) { logFile ->
                         LogItem(
                             filename = logFile.name,
@@ -321,6 +363,9 @@ fun LogsScreenContent(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
+                    val qrBoxSize = if (isDiagnosticsFocused) 340.dp else 240.dp
+                    val qrContentSize = if (isDiagnosticsFocused) 312.dp else 200.dp
+
                     Text(
                         modifier = Modifier
                             .padding(bottom = 16.dp)
@@ -332,15 +377,19 @@ fun LogsScreenContent(
                     )
                     Box(
                         modifier = Modifier
-                            .size(240.dp)
+                            .size(qrBoxSize)
                             .clip(MaterialTheme.shapes.large)
                             .background(Color.White),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val qrImage = if (isCreateFocused) serverQrImage else fileQrImage
+                        val qrImage = when {
+                            isDiagnosticsFocused -> diagnosticsQrImage
+                            isCreateFocused -> serverQrImage
+                            else -> fileQrImage
+                        }
                         if (qrImage != null) {
                             Image(
-                                modifier = Modifier.size(200.dp),
+                                modifier = Modifier.size(qrContentSize),
                                 bitmap = qrImage,
                                 contentDescription = null
                             )
@@ -353,6 +402,14 @@ fun LogsScreenContent(
                                 CircularProgressIndicator()
                             }
                         }
+                    }
+                    if (isDiagnosticsFocused && diagnosticsTextLength > 0) {
+                        Text(
+                            modifier = Modifier.padding(top = 12.dp),
+                            text = "$diagnosticsTextLength chars",
+                            fontSize = 14.sp,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
                     }
                 }
             }
@@ -411,6 +468,28 @@ fun CreateLogItem(
         onClick = onClick,
         headlineContent = {
             Text(text = stringResource(R.string.log_save_now_button))
+        }
+    )
+}
+
+@Composable
+fun DiagnosticsItem(
+    modifier: Modifier = Modifier,
+    onFocus: () -> Unit,
+    onClick: () -> Unit,
+) {
+    ListItem(
+        modifier = modifier
+            .onFocusChanged {
+                if (it.hasFocus) onFocus()
+            },
+        selected = false,
+        onClick = onClick,
+        headlineContent = {
+            Text(text = "Playback diagnostics")
+        },
+        supportingContent = {
+            Text(text = "Scan after testing; includes recent sessions and configs")
         }
     )
 }

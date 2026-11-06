@@ -46,6 +46,8 @@ data class PlayerUiState(
     val showBackToStart: Boolean = false,
     val showPreviewTip: Boolean = false,
     val playNextCountdown: Int = -1,
+    val preparingNext: Boolean = false,
+    val mediaGeneration: Long = 0,
     val nextVideoTitle: String = "",
     val showNextVideoPreview: Boolean = false,
     val nextVideoCover: String? = null,
@@ -78,6 +80,14 @@ data class PlayerUiState(
     val subtitleData: List<SubtitleItem> = emptyList(),
     val subtitleList: List<Subtitle> = emptyList(),
 )
+
+/** 切换同一视频的画质不会使字幕、弹幕等内容资源过期。 */
+internal fun PlayerUiState.acceptsResourcesFrom(source: PlayerUiState): Boolean =
+    !preparingNext && aid == source.aid && cid == source.cid
+
+/** 只有已经正式播放的当前视频可以切流，准备失败的候选不能从菜单开播。 */
+internal fun PlayerUiState.canChangeMediaProfile(hasStartedCurrentSource: Boolean): Boolean =
+    hasStartedCurrentSource && !preparingNext
 
 // 2. 播放器进度条状态 (高频更新)
 data class SeekerState(

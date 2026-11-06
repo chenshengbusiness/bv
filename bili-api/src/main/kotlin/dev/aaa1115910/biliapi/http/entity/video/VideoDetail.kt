@@ -26,7 +26,7 @@ data class VideoDetail(
     val elec: JsonObject? = null,
     val recommend: JsonObject? = null,
     @SerialName("view_addit")
-    val viewAddit: JsonObject,
+    val viewAddit: JsonObject? = null,
     val guide: JsonObject? = null,
     @SerialName("query_tags")
     val queryTags: JsonObject? = null,

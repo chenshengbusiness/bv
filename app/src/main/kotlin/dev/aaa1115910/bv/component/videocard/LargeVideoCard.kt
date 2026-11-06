@@ -99,6 +99,20 @@ fun LargeVideoCard(
                         )
                     ) {}
                 }
+                data.displayBadge?.let { badge ->
+                    Surface(
+                        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                        colors = SurfaceDefaults.colors(containerColor = Color(0xFFF0743F)),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
+                }
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)

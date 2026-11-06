@@ -14,7 +14,7 @@ import kotlinx.serialization.json.JsonElement
 data class ProxyWebPlayUrlData(
     val code: Int = 0,
     @SerialName("is_preview")
-    val isPreview: Int = 0,
+    val isPreview: Int? = null,
     val fnver: Int = 0,
     val fnval: Int = 0,
     @SerialName("video_project")
@@ -69,7 +69,7 @@ data class ProxyWebPlayUrlData(
 data class ProxyAppPlayUrlData(
     val code: Int = 0,
     @SerialName("is_preview")
-    val isPreview: Int = 0,
+    val isPreview: Int? = null,
     val fnver: Int = 0,
     val fnval: Int = 0,
     @SerialName("video_project")

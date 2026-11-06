@@ -6,7 +6,7 @@ import kotlinx.serialization.json.JsonElement
 
 /**
  * @param code 作用尚不明确 pcg独有
- * @param isPreview 作用尚不明确 pcg独有
+ * @param isPreview 服务端显式试看标志：1 试看，0 非试看，null 表示未提供
  * @param fnver 请求时提供的 fnver pcg独有
  * @param fnval 请求时提供的 fnval pcg独有
  * @param videoProject 作用尚不明确 pcg独有
@@ -43,7 +43,7 @@ import kotlinx.serialization.json.JsonElement
 data class PlayUrlData(
     val code: Int = 0,
     @SerialName("is_preview")
-    val isPreview: Int = 0,
+    val isPreview: Int? = null,
     val fnver: Int = 0,
     val fnval: Int = 0,
     @SerialName("video_project")

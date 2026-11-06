@@ -19,6 +19,11 @@ abstract class AbstractVideoPlayer {
     /** 准备开始播放 */
     abstract fun prepare()
 
+    /** Prepare a next item without starting playback, with a bounded prebuffer. */
+    abstract fun prepareForNext()
+
+    abstract val isReady: Boolean
+
     /** 播放 */
     abstract fun start()
 

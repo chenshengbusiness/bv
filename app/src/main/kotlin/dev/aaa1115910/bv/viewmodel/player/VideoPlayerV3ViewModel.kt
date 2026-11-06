@@ -2,6 +2,19 @@ package dev.aaa1115910.bv.viewmodel.player
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
+import dev.aaa1115910.biliapi.entity.DashVideo
+import dev.aaa1115910.biliapi.entity.PlaybackAccess
+import dev.aaa1115910.bv.player.NextPlaybackGate
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -46,7 +59,10 @@ import dev.aaa1115910.bv.ui.state.PlayerState
 import dev.aaa1115910.bv.ui.state.PlayerUiState
 import dev.aaa1115910.bv.ui.state.SeekerState
 import dev.aaa1115910.bv.ui.state.SubtitleState
+import dev.aaa1115910.bv.ui.state.acceptsResourcesFrom
+import dev.aaa1115910.bv.ui.state.canChangeMediaProfile
 import dev.aaa1115910.bv.util.Prefs
+import dev.aaa1115910.bv.util.PlaybackDiagnostics
 import dev.aaa1115910.bv.util.fException
 import dev.aaa1115910.bv.util.fInfo
 import dev.aaa1115910.bv.util.fWarn
@@ -116,10 +132,28 @@ class VideoPlayerV3ViewModel(
     private var backToStartCountdownJob: Job? = null
     private var playNextCountdownJob: Job? = null
     private var previewTipCountdownJob: Job? = null
+    private var subtitleJob: Job? = null
+    private var detailJob: Job? = null
+    private val nextGate = NextPlaybackGate()
+    private var nextTicket = 0L
+    private var preparedNext: PreparedNext? = null
+    private var transitionDone: CompletableDeferred<Unit>? = null
+    private var candidateJob: Deferred<VerifiedNext?>? = null
+    private var previewJob: Job? = null
+    private var candidateKey: CandidateKey? = null
+    private var candidateCreatedAt = 0L
+    // False while a source is only being prepared: its progress is not watch history.
+    private var hasStartedCurrentSource = false
+    private val decoderSupport by lazy { VideoDecoderSupport() }
 
     private val videoPlayerListener = object : VideoPlayerListener {
         override fun onError(error: Exception) {
             logger.info { "onError: $error" }
+            PlaybackDiagnostics.recordError(error.stackTraceToString())
+            if (_uiState.value.preparingNext) {
+                failNextPreparation(error.message ?: "下一条准备失败")
+                return
+            }
             _uiState.update {
                 it.copy(
                     playerState = PlayerState.Error(
@@ -131,6 +165,12 @@ class VideoPlayerV3ViewModel(
 
         override fun onReady() {
             logger.info { "onReady" }
+            PlaybackDiagnostics.recordEvent("ready", playerSnapshot())
+            if (_uiState.value.preparingNext) {
+                nextGate.markReady(nextTicket, preparedNext != null && videoPlayer?.isReady == true)
+                tryStartPreparedNext()
+                return
+            }
             _uiState.update { it.copy(playerState = PlayerState.Ready) }
 
             updatePlaySpeed(forceUpdate = true)
@@ -141,6 +181,12 @@ class VideoPlayerV3ViewModel(
 
         override fun onPlay() {
             logger.info { "onPlay" }
+            PlaybackDiagnostics.recordEvent("play", playerSnapshot())
+            if (_uiState.value.preparingNext) {
+                videoPlayer?.pause()
+                return
+            }
+            hasStartedCurrentSource = true
             danmakuPlayer?.start()
             _uiState.update { it.copy(playerState = PlayerState.Playing, isBuffering = false) }
 
@@ -152,18 +198,25 @@ class VideoPlayerV3ViewModel(
 
         override fun onPause() {
             logger.info { "onPause" }
+            PlaybackDiagnostics.recordEvent("pause")
             danmakuPlayer?.pause()
-            _uiState.update { it.copy(playerState = PlayerState.Paused) }
+            if (!_uiState.value.preparingNext && _uiState.value.playerState != PlayerState.Ended) {
+                _uiState.update { it.copy(playerState = PlayerState.Paused) }
+            }
         }
 
         override fun onBuffering() {
             logger.info { "onBuffering" }
+            PlaybackDiagnostics.recordEvent("buffering")
+            if (_uiState.value.preparingNext) nextGate.markReady(nextTicket, false)
             danmakuPlayer?.pause()
             _uiState.update { it.copy(isBuffering = true) }
         }
 
         override fun onEnd() {
             logger.info { "onEnd" }
+            PlaybackDiagnostics.recordEvent("end")
+            if (_uiState.value.preparingNext) return
             danmakuPlayer?.pause()
             stopSeekerUpdater()
 
@@ -303,10 +356,18 @@ class VideoPlayerV3ViewModel(
     }
 
     fun detachPlayer() {
+        PlaybackDiagnostics.recordEvent("detach_player", playerSnapshot())
         syncProgress(scope = detachedWorkScope, isDetaching = true)
-
+        cancelPlayNext()
+        loadVideoJob?.cancel()
+        detailJob?.cancel()
+        subtitleJob?.cancel()
+        stopSeekerUpdater()
+        hasStartedCurrentSource = false
+        videoPlayer?.setPlayerEventListener(null)
         videoPlayer?.release()
         videoPlayer = null
+        PlaybackDiagnostics.finishCurrent("detach_player")
     }
 
     fun initDanmakuPlayer() {
@@ -315,15 +376,24 @@ class VideoPlayerV3ViewModel(
     }
 
     fun releaseDanmakuPlayer() {
+        PlaybackDiagnostics.recordEvent("release_danmaku")
         danmakuPlayer?.release()
         danmakuPlayer = null
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        detachPlayer()
+        releaseDanmakuPlayer()
+    }
+
     fun loadSubtitle(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        subtitleJob?.cancel()
+        val sourceState = _uiState.value
+        subtitleJob = viewModelScope.launch(Dispatchers.IO) {
             if (id == -1L) {
                 _uiState.update {
-                    it.copy(
+                    if (!it.acceptsResourcesFrom(sourceState)) it else it.copy(
                         subtitleId = -1,
                         subtitleData = emptyList()
                     )
@@ -333,19 +403,23 @@ class VideoPlayerV3ViewModel(
             var subtitleName = ""
             runCatching {
                 val subtitle =
-                    _uiState.value.subtitleList.find { it.id == id } ?: return@runCatching
+                    sourceState.subtitleList.find { it.id == id } ?: return@runCatching
                 subtitleName = subtitle.langDoc
                 logger.info { "Subtitle url: ${subtitle.url}" }
                 val client = HttpClient(OkHttp)
-                val responseText = client.get(subtitle.url).bodyAsText()
+                val responseText = try {
+                    client.get(subtitle.url).bodyAsText()
+                } finally {
+                    client.close()
+                }
                 val subtitleData = SubtitleParser.fromBccString(responseText)
+                currentCoroutineContext().ensureActive()
                 _uiState.update {
-                    it.copy(
-                        subtitleId = id,
-                        subtitleData = subtitleData
-                    )
+                    if (!it.acceptsResourcesFrom(sourceState)) it
+                    else it.copy(subtitleId = id, subtitleData = subtitleData)
                 }
             }.onFailure {
+                if (it is CancellationException) throw it
                 logger.fInfo { "Load subtitle failed: ${it.stackTraceToString()}" }
             }.onSuccess {
                 logger.fInfo { "Load subtitle $subtitleName success" }
@@ -374,6 +448,7 @@ class VideoPlayerV3ViewModel(
     }
 
     fun updateMediaProfile(action: MediaProfileSettingAction) {
+        if (!_uiState.value.canChangeMediaProfile(hasStartedCurrentSource)) return
         val old = _uiState.value.mediaProfileState
         val new = when (action) {
             is MediaProfileSettingAction.SetQuality -> old.copy(qualityId = action.value)
@@ -384,6 +459,10 @@ class VideoPlayerV3ViewModel(
         if (old == new) return
 
         _uiState.update { it.copy(mediaProfileState = new) }
+        PlaybackDiagnostics.recordEvent(
+            name = "profile_change",
+            detail = "q=${new.qualityId},vc=${new.videoCodec.name},a=${new.audio.name}"
+        )
 
         videoPlayer?.let { player ->
             player.pause()
@@ -393,7 +472,8 @@ class VideoPlayerV3ViewModel(
             val mediaUrls = resolveMediaUrls(new.qualityId, new.videoCodec, new.audio)
 
             if (mediaUrls != null) {
-                // 执行播放逻辑
+                // Reset the first-frame mask for this source without changing the watch identity.
+                _uiState.update { it.copy(mediaGeneration = it.mediaGeneration + 1) }
                 player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
                 player.prepare()
                 if (currentPosition > 0) {
@@ -475,76 +555,52 @@ class VideoPlayerV3ViewModel(
      * 触发播放结束后的检查逻辑
      */
     fun checkAndPlayNext() {
-        val shouldForcePlayNext = videoInfoRepository.isTodayUpdatePlayMode
-        if (!shouldForcePlayNext) {
+        if (_uiState.value.preparingNext) return
+        if (!videoInfoRepository.isTodayUpdatePlayMode) {
             when (Prefs.actionAfterPlay) {
                 ActionAfterPlayItems.Pause -> return
                 ActionAfterPlayItems.Exit -> {
-                    viewModelScope.launch {
-                        _uiEffect.emit(PlayerUiEffect.FinishActivity)
-                    }
-
+                    viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.FinishActivity) }
                     return
                 }
-
-                ActionAfterPlayItems.PlayRelated -> {
-                    val firstRelatedVideo = _uiState.value.relatedVideos.firstOrNull()
-                    firstRelatedVideo?.cid?.let {
-                        val nextVideo = VideoListItem(
-                            aid = firstRelatedVideo.avid,
-                            cid = firstRelatedVideo.cid,
-                            title = firstRelatedVideo.title
-                        )
-                        playNewVideo(newVideo = nextVideo)
-
-                        // 因为番剧无相关视频，需要继续播放，所以在这里return
-                        return
-                    }
-                }
-
-                ActionAfterPlayItems.PlayNext -> {
-                    /* 继续执行 */
-                }
+                else -> Unit
             }
         }
-
-        val nextTarget = findNextPlayTarget()
-
-        // 3. 根据查找结果执行操作
-        if (nextTarget != null) {
-            startNextEpisodeCountdown(nextTarget)
-        } else {
-            // 没有下一集了，发送事件关闭页面
-            viewModelScope.launch {
-                _uiEffect.emit(PlayerUiEffect.FinishActivity)
-            }
-        }
+        startNextEpisodeCountdown()
     }
 
-    /**
-     * 更新下一集的预览信息（保留本地特性）
-     */
+    /** Only check a few nearby candidates, and only when the preview can actually appear. */
     private fun updateNextVideoPreview() {
-        val nextTarget = findNextPlayTarget()
-        _uiState.update {
-            it.copy(
-                nextVideoTitle = nextTarget?.title ?: "",
-                nextVideoCover = nextTarget?.cover
-            )
+        val player = videoPlayer ?: return
+        if (_uiState.value.preparingNext || !player.isPlaying || player.duration <= 0 ||
+            player.duration - player.currentPosition !in 1..10_000
+        ) return
+        if (!videoInfoRepository.isTodayUpdatePlayMode &&
+            Prefs.actionAfterPlay !in listOf(ActionAfterPlayItems.PlayNext, ActionAfterPlayItems.PlayRelated)
+        ) return
+        if (previewJob?.isActive == true) return
+        val request = nextCandidateRequest()
+        val sourceAid = _uiState.value.aid
+        val sourceCid = _uiState.value.cid
+        previewJob = viewModelScope.launch {
+            val next = request.await()
+            if (!_uiState.value.preparingNext && _uiState.value.aid == sourceAid &&
+                _uiState.value.cid == sourceCid && candidateJob === request
+            ) {
+                _uiState.update {
+                    it.copy(nextVideoTitle = next?.video?.title.orEmpty(), nextVideoCover = next?.video?.cover)
+                }
+            }
         }
     }
 
     fun playNextNow() {
-        playNextCountdownJob?.cancel()
-        _uiState.update { it.copy(showSkipToNextEp = false) }
-
-        findNextPlayTarget()?.let { playNextTarget(it) }
+        if (_uiState.value.preparingNext) return
+        startNextEpisodeCountdown(delayMs = 0)
     }
 
     fun playPreviousNow() {
-        playNextCountdownJob?.cancel()
-        _uiState.update { it.copy(showSkipToNextEp = false) }
-
+        if (_uiState.value.preparingNext) return
         findPreviousPlayTarget()?.let { playNextTarget(it) }
     }
 
@@ -563,9 +619,26 @@ class VideoPlayerV3ViewModel(
     }
 
     fun cancelPlayNext() {
+        val wasPreparing = _uiState.value.preparingNext
+        nextGate.cancel()
         playNextCountdownJob?.cancel()
+        candidateJob?.cancel()
+        previewJob?.cancel()
+        candidateJob = null
+        candidateKey = null
+        preparedNext = null
+        if (wasPreparing) {
+            hasStartedCurrentSource = false
+            playData = null
+            videoPlayer?.reset()
+        }
         _uiState.update {
             it.copy(
+                availableQuality = if (wasPreparing) emptyMap() else it.availableQuality,
+                availableVideoCodec = if (wasPreparing) emptyList() else it.availableVideoCodec,
+                availableAudio = if (wasPreparing) emptyList() else it.availableAudio,
+                mediaProfileState = if (wasPreparing) MediaProfileState() else it.mediaProfileState,
+                preparingNext = false,
                 showSkipToNextEp = false,
                 playNextCountdown = -1,
                 nextVideoTitle = "",
@@ -609,8 +682,14 @@ class VideoPlayerV3ViewModel(
     }
 
     fun playNewVideo(newVideo: VideoListItem) {
-        videoInfoRepository.lastPlayedAid = newVideo.aid
+        syncProgress(viewModelScope)
+        hasStartedCurrentSource = false
+        cancelPlayNext()
+        loadVideoJob?.cancel()
+        detailJob?.cancel()
+        subtitleJob?.cancel()
         videoPlayer?.pause()
+        videoInfoRepository.lastPlayedAid = newVideo.aid
 
         val state = _uiState.value
 
@@ -619,7 +698,7 @@ class VideoPlayerV3ViewModel(
 
         // 切换视频时更新detail
         if (shouldUpdateVideoDetail) {
-            viewModelScope.launch(Dispatchers.IO) {
+            detailJob = viewModelScope.launch(Dispatchers.IO) {
                 videoInfoRepository.loadVideoDetail(newVideo.aid, Prefs.apiType)
             }
         }
@@ -628,9 +707,6 @@ class VideoPlayerV3ViewModel(
         if (shouldUpdateVideoList) {
             videoInfoRepository.updateVideoList(listOf(newVideo))
         }
-
-        // 更新播放历史并上传
-        syncProgress(viewModelScope)
 
         // 重置弹幕
         releaseDanmakuPlayer()
@@ -644,6 +720,9 @@ class VideoPlayerV3ViewModel(
                 epid = newVideo.epid,
                 seasonId = newVideo.seasonId ?: 0,
                 title = newVideo.title,
+                lastPlayed = 0,
+                fromSeason = newVideo.epid != null && newVideo.epid != 0,
+                mediaGeneration = it.mediaGeneration + 1,
                 isBuffering = true,
                 videoShot = null,
                 danmakuMask = null,
@@ -666,6 +745,7 @@ class VideoPlayerV3ViewModel(
         val avid = state.aid
         val cid = state.cid
         val epid = state.epid
+        PlaybackDiagnostics.startSession(state, "load_video")
 
         loadVideoJob?.cancel()
         loadVideoJob = viewModelScope.launch(Dispatchers.IO) {
@@ -685,33 +765,29 @@ class VideoPlayerV3ViewModel(
 
                 resolveUrlsAndPlay(avid, targetCid, epid)
 
-                launch {
-                    updateSubtitle()
-                    val lastPlayEnabledSubtitle = _uiState.value.subtitleId != -1L
-                    if (lastPlayEnabledSubtitle) {
-                        logger.info { "Subtitle is enabled, auto-enabling first subtitle..." }
-                        enableFirstSubtitle()
-                    }
-                }
-                launch { loadDanmaku(targetCid) }
-                launch { updateDanmakuMask() }
-                launch { updateVideoShot() }
-                launch {
-                    updateVideoPages()
-                    if (Prefs.actionAfterPlay == ActionAfterPlayItems.PlayNext) {
-                        updateNextVideoPreview()
-                    }
-                }
+                loadAuxiliaryResources(targetCid)
             } catch (e: CancellationException) {
                 throw e // 让结构化并发正常取消，不作为播放错误处理
             } catch (e: Exception) {
                 logger.error(e) { "Loading video data error: $e" }
+                PlaybackDiagnostics.recordError(e.stackTraceToString())
 
                 _uiState.update {
                     it.copy(playerState = PlayerState.Error(e.stackTraceToString()))
                 }
             }
         }
+    }
+
+    private suspend fun loadAuxiliaryResources(cid: Long) = coroutineScope {
+        launch {
+            updateSubtitle()
+            if (_uiState.value.subtitleId != -1L) withContext(Dispatchers.Main) { enableFirstSubtitle() }
+        }
+        launch { loadDanmaku(cid) }
+        launch { updateDanmakuMask() }
+        launch { updateVideoShot() }
+        launch { updateVideoPages() }
     }
 
     private suspend fun resolveUrlsAndPlay(avid: Long, cid: Long, epid: Int? = 0) {
@@ -755,68 +831,49 @@ class VideoPlayerV3ViewModel(
     ): PlaybackConfig {
         logger.fInfo { "Load play url: [av=$avid, cid=$cid, preferApi=$preferApi, proxyArea=$proxyArea]" }
 
-        return runCatching {
-            // 1. 获取播放数据
-            val playData = fetchPlayData(avid, cid, epid, preferApi, proxyArea)
-            this@VideoPlayerV3ViewModel.playData = playData
-
-            logger.fInfo { "Load play data response success. Play data: $playData" }
-
-            // 2. 解析并去重可用的清晰度 (使用 associate 替代 forEach + mutableMap)
-            val resolutionMap = playData.dashVideos.associate { video ->
-                video.quality to Resolution.fromCode(video.quality)
-                    .getShortDisplayName(BVApp.context)
-            }
-            logger.fInfo { "Video available resolution: $resolutionMap" }
-
-            // 3. 解析并去重可用的音质 (使用 buildList 和 distinct 替代 forEach + mutableList)
-            val availableAudioList = buildList {
-                addAll(playData.dashAudios.map { Audio.fromCode(it.codecId) })
-                playData.dolby?.let { add(Audio.fromCode(it.codecId)) }
-                playData.flac?.let { add(Audio.fromCode(it.codecId)) }
-            }.distinct()
-
-            logger.fInfo { "Video available audio: $availableAudioList" }
-
-            // 4. 计算目标清晰度、音质和编码 (已抽取业务逻辑)
-            val targetQualityId =
-                calculateTargetQuality(resolutionMap.keys, Prefs.defaultQuality.code)
-            val targetAudio = calculateTargetAudio(availableAudioList, Prefs.defaultAudio)
-            val targetCodec = getTargetVideoCodec()
-
-            // 5. 统一批量更新 UI State (避免多次触发重组)
-            _uiState.update {
-                it.copy(
-                    availableQuality = resolutionMap,
-                    availableAudio = availableAudioList,
-                    mediaProfileState = it.mediaProfileState.copy(
-                        qualityId = targetQualityId,
-                        audio = targetAudio
-                    )
-                )
-            }
-
-            // 6. 付费视频预览状态提示
-            if (playData.needPay) {
-                startShowPreviewTipCountdown()
-            }
-
-            PlaybackConfig(
-                qn = targetQualityId,
-                codec = targetCodec,
-                audio = targetAudio
-            )
-        }.onFailure { throwable ->
-            logger.fException(throwable) { "Load video failed" }
-        }.onSuccess {
-            logger.fInfo { "Load play url success" }
-        }.getOrThrow()
+        val data = fetchPlayData(avid, cid, epid, preferApi, proxyArea)
+        currentCoroutineContext().ensureActive()
+        return withContext(Dispatchers.Main) { applyPlaybackData(data) }
     }
 
+    private fun applyPlaybackData(data: PlayData): PlaybackConfig {
+        val supported = data.dashVideos.filter { it.baseUrl.isNotBlank() && decoderSupport.isSupported(it) }
+        val selected = selectVideoStream(
+            supported, Prefs.defaultQuality.code, Prefs.defaultVideoCodec,
+            Prefs.enableSmartHighestQuality, decoderSupport::isSupported
+        ) ?: throw IllegalStateException("没有设备支持的可播放视频流，请尝试调整解码设置")
+        playData = data
+        val resolutions = supported.associate {
+            it.quality to Resolution.fromCode(it.quality).getShortDisplayName(BVApp.context)
+        }
+        val audios = buildList {
+            addAll(data.dashAudios.map { Audio.fromCode(it.codecId) })
+            data.dolby?.let { add(Audio.fromCode(it.codecId)) }
+            data.flac?.let { add(Audio.fromCode(it.codecId)) }
+        }.distinct()
+        val codec = streamCodec(selected)
+        val audio = calculateTargetAudio(audios, Prefs.defaultAudio)
+        _uiState.update {
+            it.copy(
+                availableQuality = resolutions,
+                availableAudio = audios,
+                availableVideoCodec = supported.filter { v -> v.quality == selected.quality }
+                    .map(::streamCodec).distinct(),
+                mediaProfileState = MediaProfileState(selected.quality, codec, audio)
+            )
+        }
+        if (data.access == PlaybackAccess.Preview || data.needPay) startShowPreviewTipCountdown()
+        return PlaybackConfig(selected.quality, codec, audio)
+    }
+
+    private fun streamCodec(video: DashVideo): VideoCodec =
+        video.codecs?.let(VideoCodec::fromCodecString) ?: VideoCodec.fromCodecId(video.codecId)
+
     private suspend fun fetchPlayData(
-        avid: Long, cid: Long, epid: Int, preferApi: ApiType, proxyArea: ProxyArea
+        avid: Long, cid: Long, epid: Int, preferApi: ApiType, proxyArea: ProxyArea,
+        fromSeason: Boolean = _uiState.value.fromSeason
     ): PlayData {
-        return if (_uiState.value.fromSeason) {
+        return if (fromSeason) {
             videoPlayRepository.getPgcPlayData(
                 aid = avid,
                 cid = cid,
@@ -835,19 +892,6 @@ class VideoPlayerV3ViewModel(
         }
     }
 
-    private fun calculateTargetQuality(availableQualities: Set<Int>, defaultQualityCode: Int): Int {
-        if (Prefs.enableSmartHighestQuality) {
-            return availableQualities.sorted().lastOrNull() ?: 0
-        }
-
-        if (availableQualities.contains(defaultQualityCode)) return defaultQualityCode
-
-        val sortedQualities = availableQualities.sorted()
-        return sortedQualities.findLast { it <= defaultQualityCode }
-            ?: sortedQualities.firstOrNull()
-            ?: 0
-    }
-
     private fun calculateTargetAudio(availableAudio: List<Audio>, defaultAudio: Audio): Audio {
         if (availableAudio.contains(defaultAudio)) return defaultAudio
 
@@ -860,50 +904,6 @@ class VideoPlayerV3ViewModel(
             availableAudio.contains(Audio.A64K) -> Audio.A64K
             else -> availableAudio.firstOrNull() ?: Audio.A132K
         }
-    }
-
-    private fun getTargetVideoCodec(): VideoCodec? {
-        val state = _uiState.value
-        val playData = playData ?: return null
-
-        if (Prefs.apiType == ApiType.App && playData.codec.isEmpty()) {
-            val videoItem = playData.dashVideos
-                .find { it.quality == state.mediaProfileState.qualityId }
-                ?: playData.dashVideos.firstOrNull()
-                ?: return null
-
-            val codec = VideoCodec.fromCodecId(videoItem.codecId)
-            _uiState.update {
-                it.copy(
-                    availableVideoCodec = listOf(codec),
-                    mediaProfileState = it.mediaProfileState.copy(
-                        videoCodec = VideoCodec.fromCodecId(videoItem.codecId)
-                    )
-                )
-            }
-            return codec
-        }
-
-        val supportedCodec = playData.codec
-        val codecList = supportedCodec[state.mediaProfileState.qualityId]
-            ?.mapNotNull { VideoCodec.fromCodecString(it) }
-            ?.takeIf { it.isNotEmpty() }
-            ?: return null
-
-        val targetVideoCodec = if (codecList.contains(Prefs.defaultVideoCodec)) {
-            Prefs.defaultVideoCodec
-        } else {
-            codecList.minByOrNull { it.ordinal } ?: return null
-        }
-
-        _uiState.update {
-            it.copy(
-                availableVideoCodec = codecList,
-                mediaProfileState = it.mediaProfileState.copy(videoCodec = targetVideoCodec)
-            )
-        }
-        logger.fInfo { "Select codec: $targetVideoCodec" }
-        return targetVideoCodec
     }
 
     private fun resolveMediaUrls(
@@ -923,17 +923,9 @@ class VideoPlayerV3ViewModel(
             "Video quality：${state.availableQuality[targetQn]}, video encoding：$targetCodec"
         }
 
-        val foundVideoItem = currentPlayData.dashVideos.find {
-            when (Prefs.apiType) {
-                ApiType.Web -> it.quality == targetQn && it.codecs?.startsWith(targetCodec.prefix) == true
-                ApiType.App -> {
-                    if (currentPlayData.codec.isEmpty()) it.quality == targetQn
-                    else it.quality == targetQn && it.codecs?.startsWith(targetCodec.prefix) == true
-                }
-            }
-        }
-
-        val actualVideoItem = foundVideoItem ?: currentPlayData.dashVideos.firstOrNull() ?: run {
+        val actualVideoItem = selectVideoStream(
+            currentPlayData.dashVideos, targetQn, targetCodec, false, decoderSupport::isSupported
+        ) ?: run {
             logger.fWarn { "No available video stream found" }
             return null
         }
@@ -973,9 +965,17 @@ class VideoPlayerV3ViewModel(
         _uiState.update {
             it.copy(
                 videoHeight = actualVideoItem.height,
-                videoWidth = actualVideoItem.width
+                videoWidth = actualVideoItem.width,
+                mediaProfileState = it.mediaProfileState.copy(
+                    qualityId = actualVideoItem.quality,
+                    videoCodec = streamCodec(actualVideoItem)
+                ),
+                availableVideoCodec = currentPlayData.dashVideos
+                    .filter { v -> v.quality == actualVideoItem.quality && decoderSupport.isSupported(v) }
+                    .map(::streamCodec).distinct()
             )
         }
+        PlaybackDiagnostics.recordMediaResolved(_uiState.value, videoUrl, audioUrl)
 
         return MediaUrls(videoUrl, audioUrl)
     }
@@ -987,17 +987,30 @@ class VideoPlayerV3ViewModel(
         }
 
         logger.info { "Execute playback -> Video: ${mediaUrls.videoUrl}, Audio: ${mediaUrls.audioUrl}" }
+        PlaybackDiagnostics.recordEvent("prepare")
         player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
         player.prepare()
         player.start()
     }
 
+    fun onFirstFrameRendered(width: Int, height: Int) {
+        PlaybackDiagnostics.recordFirstFrame(width, height)
+        PlaybackDiagnostics.recordEvent("player_debug", videoPlayer?.debugInfo)
+    }
+
+    private fun playerSnapshot(): String? {
+        val player = videoPlayer ?: return null
+        return "pos=${player.currentPosition},dur=${player.duration},buf=${player.bufferedPercentage}," +
+                "size=${player.videoWidth}x${player.videoHeight},playing=${player.isPlaying}"
+    }
+
     // 加载合集内的分P
     private suspend fun updateVideoPages() {
-        videoInfoRepository.updateUgcPages(Prefs.apiType)
+        videoInfoRepository.updateUgcPages(_uiState.value.aid, Prefs.apiType)
     }
 
     private suspend fun loadDanmaku(cid: Long) {
+        val sourceState = _uiState.value
         runCatching {
             val danmakuXmlData = BiliHttpApi.getDanmakuXml(cid = cid, sessData = Prefs.sessData)
 
@@ -1016,9 +1029,14 @@ class VideoPlayerV3ViewModel(
                 )
             }
         }.onSuccess { list ->
-            danmakuPlayer?.updateData(list)
+            withContext(Dispatchers.Main) {
+                if (_uiState.value.acceptsResourcesFrom(sourceState)) {
+                    danmakuPlayer?.updateData(list)
+                }
+            }
             logger.fInfo { "Load danmaku success, size: ${list.size}" }
         }.onFailure { error ->
+            if (error is CancellationException) throw error
             logger.fWarn { "Load danmaku failed: ${error.stackTraceToString()}" }
         }
     }
@@ -1032,13 +1050,14 @@ class VideoPlayerV3ViewModel(
                 cid = state.cid,
                 preferApiType = Prefs.apiType
             )
+            currentCoroutineContext().ensureActive()
             _uiState.update { currentState ->
-                currentState.copy(
-                    subtitleList = subtitleList
-                )
+                if (!currentState.acceptsResourcesFrom(state)) currentState
+                else currentState.copy(subtitleList = subtitleList)
             }
             logger.fInfo { "Update subtitle size: ${subtitleList.size}" }
         }.onFailure {
+            if (it is CancellationException) throw it
             logger.fWarn { "Update subtitle failed: ${it.stackTraceToString()}" }
         }
     }
@@ -1066,6 +1085,7 @@ class VideoPlayerV3ViewModel(
     ) {
         val player = videoPlayer ?: return
         val state = _uiState.value
+        if (!hasStartedCurrentSource || state.preparingNext) return
 
         val currentTime = (player.currentPosition.coerceAtLeast(0) / 1000).toInt()
         val totalTime = (player.duration.coerceAtLeast(0) / 1000).toInt()
@@ -1074,7 +1094,8 @@ class VideoPlayerV3ViewModel(
         if (updateLocal) {
             videoInfoRepository.updateHistory(
                 progress = reportTime,
-                lastPlayedCid = state.cid
+                lastPlayedCid = state.cid,
+                aid = state.aid
             )
         }
 
@@ -1139,10 +1160,15 @@ class VideoPlayerV3ViewModel(
                 preferApiType = Prefs.apiType
             )
 
-            _uiState.update { it.copy(danmakuMask = mask) }
+            currentCoroutineContext().ensureActive()
+            _uiState.update {
+                if (!it.acceptsResourcesFrom(state)) it
+                else it.copy(danmakuMask = mask)
+            }
 
             logger.fInfo { "Load danmaku mask segments: ${mask?.segmentCount ?: 0}" }
         }.onFailure {
+            if (it is CancellationException) throw it
             logger.fWarn { "Load danmaku mask failed: ${it.stackTraceToString()}" }
         }
     }
@@ -1155,9 +1181,14 @@ class VideoPlayerV3ViewModel(
                 cid = state.cid,
                 preferApiType = Prefs.apiType
             )
-            _uiState.update { it.copy(videoShot = videoShot) }
+            currentCoroutineContext().ensureActive()
+            _uiState.update {
+                if (!it.acceptsResourcesFrom(state)) it
+                else it.copy(videoShot = videoShot)
+            }
             logger.fInfo { "Load video shot success" }
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             logger.fWarn { "Load video shot failed: ${err.stackTraceToString()}" }
         }
     }
@@ -1248,28 +1279,86 @@ class VideoPlayerV3ViewModel(
         danmakuPlayer?.setDanmakuRollingSpeed(factor)
     }
 
-    private fun findNextPlayTarget(): NextPlayTarget? {
-        val currentState = _uiState.value
-        val videoList = currentState.availableVideoList
-        val currentCid = currentState.cid
-
-        val videoListIndex = videoList.indexOfFirst { it.aid == currentState.aid }
-        if (videoListIndex == -1) return null
-
-        val currentVideoItem = videoList.getOrNull(videoListIndex)
-        if (currentVideoItem?.ugcPages?.isNotEmpty() == true) {
-            val currentInnerIndex = currentVideoItem.ugcPages.indexOfFirst { it.cid == currentCid }
-            if (currentInnerIndex != -1 && currentInnerIndex + 1 < currentVideoItem.ugcPages.size) {
-                val nextPage = currentVideoItem.ugcPages[currentInnerIndex + 1]
-                return NextPlayTarget.UgcPage(currentVideoItem, nextPage)
+    private fun nextCandidates(): List<VideoListItem> {
+        val state = _uiState.value
+        if (!videoInfoRepository.isTodayUpdatePlayMode &&
+            Prefs.actionAfterPlay == ActionAfterPlayItems.PlayRelated && state.relatedVideos.isNotEmpty()
+        ) {
+            return state.relatedVideos.take(5).map {
+                VideoListItem(it.avid, it.cid ?: 0, it.epId, title = it.title, cover = it.cover,
+                    isChargingExclusive = it.isChargingExclusive)
             }
         }
+        val index = state.availableVideoList.indexOfFirst { it.aid == state.aid }
+        if (index == -1) return emptyList()
+        val current = state.availableVideoList[index]
+        val pages = current.ugcPages.orEmpty()
+        val pageIndex = pages.indexOfFirst { it.cid == state.cid }
+        return buildList {
+            if (pageIndex >= 0) {
+                pages.drop(pageIndex + 1).take(5).forEach {
+                    add(current.copy(cid = it.cid, title = it.title))
+                }
+            }
+            addAll(state.availableVideoList.drop(index + 1).take(5))
+        }.take(5)
+    }
 
-        if (videoListIndex + 1 < videoList.size) {
-            return NextPlayTarget.VideoItem(videoList[videoListIndex + 1])
+    private fun currentCandidateKey(candidates: List<VideoListItem>) = CandidateKey(
+        _uiState.value.aid, _uiState.value.cid, Prefs.uid, Prefs.sessData, Prefs.accessToken,
+        Prefs.apiType, _uiState.value.proxyArea, candidates
+    )
+
+    private fun nextCandidateRequest(): Deferred<VerifiedNext?> {
+        val candidates = nextCandidates()
+        val key = currentCandidateKey(candidates)
+        val now = SystemClock.elapsedRealtime()
+        candidateJob?.takeIf { candidateKey == key && now - candidateCreatedAt < 60_000 }
+            ?.let { return it }
+        candidateJob?.cancel()
+        _uiState.update { it.copy(nextVideoTitle = "", nextVideoCover = null, showNextVideoPreview = false) }
+        candidateKey = key
+        candidateCreatedAt = now
+        return viewModelScope.async {
+            for (candidate in candidates) {
+                val verified = withTimeoutOrNull(4_000) {
+                    try {
+                        withContext(Dispatchers.IO) { verifyNextCandidate(candidate, key) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.fWarn { "Skip unavailable next candidate ${candidate.aid}: ${e.javaClass.simpleName}" }
+                        null
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (currentCandidateKey(candidates) != key) return@async null
+                if (verified != null) return@async verified
+            }
+            null
+        }.also { candidateJob = it }
+    }
+
+    private suspend fun verifyNextCandidate(candidate: VideoListItem, key: CandidateKey): VerifiedNext? {
+        var video = candidate
+        // A missing cid needs metadata, not a mutation of the current detail/history repository.
+        if (video.cid == 0L) {
+            val info = BiliHttpApi.getVideoInfo(av = video.aid, sessData = key.session).getResponseData()
+            video = video.copy(cid = info.cid,
+                isChargingExclusive = video.isChargingExclusive || info.isUpowerExclusive == true)
         }
-
-        return null
+        if (video.cid == 0L) return null
+        val data = fetchPlayData(video.aid, video.cid, video.epid ?: 0, key.api, key.area,
+            fromSeason = video.epid != null && video.epid != 0)
+        currentCoroutineContext().ensureActive()
+        if (data.needPay || data.access == PlaybackAccess.Preview || data.access == PlaybackAccess.Denied) return null
+        if (data.access == PlaybackAccess.Unknown && !video.isChargingExclusive) {
+            val info = BiliHttpApi.getVideoInfo(av = video.aid, sessData = key.session).getResponseData()
+            video = video.copy(isChargingExclusive = info.isUpowerExclusive == true)
+        }
+        if (video.isChargingExclusive && data.access != PlaybackAccess.Full) return null
+        if (data.dashVideos.none { it.baseUrl.isNotBlank() && decoderSupport.isSupported(it) }) return null
+        return VerifiedNext(video, data)
     }
 
     private fun findPreviousPlayTarget(): NextPlayTarget? {
@@ -1302,32 +1391,127 @@ class VideoPlayerV3ViewModel(
         return null
     }
 
-    private fun startNextEpisodeCountdown(target: NextPlayTarget) {
-        playNextCountdownJob?.cancel()
-
-        playNextCountdownJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    showSkipToNextEp = true,
-                    playNextCountdown = 3,
-                    nextVideoTitle = target.title
-                )
-            }
-            for (i in 3 downTo 1) {
-                _uiState.update { it.copy(playNextCountdown = i) }
-                delay(1000)
-            }
-            _uiState.update {
-                it.copy(
-                    playNextCountdown = -1,
-                    showSkipToNextEp = false,
-                    nextVideoTitle = "",
-                    showNextVideoPreview = false,
-                    nextVideoCover = null
-                )
-            }
-            playNextTarget(target)
+    private fun startNextEpisodeCountdown(delayMs: Long = 5_000) {
+        if (videoPlayer == null || _uiState.value.preparingNext) return
+        // Capture and report the old source BEFORE replacing it. Prepared sources never report history.
+        syncProgress(viewModelScope)
+        hasStartedCurrentSource = false
+        val request = nextCandidateRequest()
+        val key = candidateKey ?: return
+        nextTicket = nextGate.begin(SystemClock.elapsedRealtime(), delayMs)
+        val ticket = nextTicket
+        transitionDone = CompletableDeferred()
+        _uiState.update {
+            it.copy(preparingNext = true, playNextCountdown = nextGate.remainingSeconds(SystemClock.elapsedRealtime()),
+                showNextVideoPreview = false, showSkipToNextEp = false, showBackToStart = false,
+                showPreviewTip = false, isBuffering = false, playerState = PlayerState.Ended,
+                videoShot = null, danmakuMask = null, subtitleList = emptyList(), subtitleData = emptyList())
         }
+        stopSeekerUpdater()
+        backToStartCountdownJob?.cancel()
+        previewTipCountdownJob?.cancel()
+        previewJob?.cancel()
+        subtitleJob?.cancel()
+        detailJob?.cancel()
+        val oldLoad = loadVideoJob
+        oldLoad?.cancel()
+        videoPlayer?.pause()
+        // Frees the old media source/allocator; the player and its network client remain reusable.
+        videoPlayer?.reset()
+        playData = null
+        releaseDanmakuPlayer()
+        _seekerState.value = SeekerState()
+        playNextCountdownJob = viewModelScope.launch {
+            launch {
+                while (nextGate.isCurrent(ticket)) {
+                    val seconds = nextGate.remainingSeconds(SystemClock.elapsedRealtime())
+                    _uiState.update { it.copy(playNextCountdown = seconds) }
+                    tryStartPreparedNext()
+                    if (seconds == 0) break
+                    delay(1_000)
+                }
+            }
+            try {
+                withTimeout(40_000) {
+                    oldLoad?.join()
+                    val next = request.await()
+                    if (!nextGate.isCurrent(ticket)) return@withTimeout
+                    if (next == null) {
+                        cancelPlayNext()
+                        // launch separately: cancellation of the preparation must not cancel navigation.
+                        viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.FinishActivity) }
+                        return@withTimeout
+                    }
+                    check(key.matchesAccount()) { "账号已切换，请重新选择视频" }
+                    val config = applyPlaybackData(next.data)
+                    val urls = resolveMediaUrls(config.qn, config.codec, config.audio)
+                        ?: error("视频源解析失败")
+                    _uiState.update {
+                        it.copy(nextVideoTitle = next.video.title, nextVideoCover = null,
+                            mediaGeneration = it.mediaGeneration + 1)
+                    }
+                    preparedNext = PreparedNext(next, key)
+                    videoPlayer?.playUrl(urls.videoUrl, urls.audioUrl)
+                    videoPlayer?.prepareForNext()
+                    nextGate.markReady(ticket, videoPlayer?.isReady == true)
+                    tryStartPreparedNext()
+                    transitionDone?.await()
+                }
+            } catch (e: TimeoutCancellationException) {
+                if (nextGate.isCurrent(ticket)) failNextPreparation("下一条准备超时，请返回重试")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (nextGate.isCurrent(ticket)) failNextPreparation(e.message ?: "下一条准备失败")
+            }
+        }
+    }
+
+    private fun tryStartPreparedNext() {
+        val prepared = preparedNext ?: return
+        if (!prepared.key.matchesAccount()) {
+            failNextPreparation("账号已切换，请重新选择视频")
+            return
+        }
+        nextGate.markReady(nextTicket, videoPlayer?.isReady == true)
+        if (!nextGate.takeStart(nextTicket, SystemClock.elapsedRealtime())) return
+        preparedNext = null
+        val next = prepared.next.video
+        // Commit identity only when playback is allowed, never during permission probing/preparation.
+        _uiState.update {
+            it.copy(aid = next.aid, cid = next.cid, epid = next.epid, seasonId = next.seasonId ?: 0,
+                fromSeason = next.epid != null && next.epid != 0, title = next.title,
+                lastPlayed = 0, preparingNext = false, playNextCountdown = -1,
+                nextVideoTitle = "", nextVideoCover = null, relatedVideos = emptyList(),
+                playerState = PlayerState.Ready, isBuffering = false)
+        }
+        videoInfoRepository.lastPlayedAid = next.aid
+        if (_uiState.value.availableVideoList.none { it.aid == next.aid }) {
+            videoInfoRepository.updateVideoList(listOf(next))
+        }
+        candidateJob = null
+        candidateKey = null
+        initDanmakuPlayer()
+        updatePlaySpeed(forceUpdate = true)
+        PlaybackDiagnostics.startSession(_uiState.value, "prepared_next")
+        videoPlayer?.start()
+        startSeekerUpdater()
+        loadVideoJob = viewModelScope.launch(Dispatchers.IO) { loadAuxiliaryResources(next.cid) }
+        detailJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                videoInfoRepository.loadVideoDetail(next.aid, Prefs.apiType)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.fWarn { "Next video detail unavailable: ${e.javaClass.simpleName}" }
+            }
+        }
+        transitionDone?.complete(Unit)
+    }
+
+    private fun failNextPreparation(message: String) {
+        cancelPlayNext()
+        _uiState.update { it.copy(isBuffering = false, playerState = PlayerState.Error(message)) }
     }
 
     private fun startShowPreviewTipCountdown() {
@@ -1412,7 +1596,9 @@ class VideoPlayerV3ViewModel(
         }
 
         val isPlaying = _uiState.value.playerState == PlayerState.Playing
-        if (isPlaying && duration > 0 && duration - currentPos <= 10000 && _uiState.value.nextVideoTitle.isNotEmpty()) {
+        if (isPlaying && duration > 0 && duration - currentPos in 1..10_000) updateNextVideoPreview()
+        if (isPlaying && !_uiState.value.preparingNext && duration > 0 &&
+            duration - currentPos in 1..10_000 && _uiState.value.nextVideoTitle.isNotEmpty()) {
             if (!_uiState.value.showNextVideoPreview) {
                 _uiState.update { it.copy(showNextVideoPreview = true) }
             }
@@ -1473,6 +1659,21 @@ class VideoPlayerV3ViewModel(
             .authority("upos-sz-mirrorali.bilivideo.com")
             .build()
             .toString()
+    }
+
+    private data class VerifiedNext(val video: VideoListItem, val data: PlayData)
+    private data class PreparedNext(val next: VerifiedNext, val key: CandidateKey)
+    private data class CandidateKey(
+        val sourceAid: Long,
+        val sourceCid: Long,
+        val uid: Long,
+        val session: String,
+        val token: String,
+        val api: ApiType,
+        val area: ProxyArea,
+        val candidates: List<VideoListItem>
+    ) {
+        fun matchesAccount() = uid == Prefs.uid && session == Prefs.sessData && token == Prefs.accessToken
     }
 
     private sealed interface NextPlayTarget {

@@ -210,8 +210,8 @@ object Prefs {
 
     var enableDynamicLoadControl by pref(PrefKeys.prefEnableDynamicLoadControlKey, true)
     var enableTunneling by pref(PrefKeys.prefEnableTunnelingKey, true)
-    var enableMediaCodecHighPriority by pref(PrefKeys.prefEnableMediaCodecHighPriorityKey, true)
-    var enableSmartGcBeforePlay by pref(PrefKeys.prefEnableSmartGcBeforePlayKey, true)
+    var enableMediaCodecHighPriority by pref(PrefKeys.prefEnableMediaCodecHighPriorityKey, false)
+    var enableSmartGcBeforePlay by pref(PrefKeys.prefEnableSmartGcBeforePlayKey, false)
     var enableSmartHighestQuality by pref(PrefKeys.prefEnableSmartHighestQualityKey, true)
 
     // =========================================================================

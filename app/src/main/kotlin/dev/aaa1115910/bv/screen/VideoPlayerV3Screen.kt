@@ -59,6 +59,7 @@ fun VideoPlayerV3Screen(
     var isLooping by remember { mutableStateOf(false) }
     var showPersistentSeek by remember { mutableStateOf(Prefs.showPersistentSeek) }
     val uiState by playerViewModel.uiState.collectAsState()
+    val showPlayNextOverlay = uiState.preparingNext || uiState.playNextCountdown > 0
     val seekerState = playerViewModel.seekerState.collectAsState()
 
     val videoShotCache by remember(uiState.videoShot) { mutableStateOf(VideoShotImageCache()) }
@@ -171,6 +172,7 @@ fun VideoPlayerV3Screen(
             playerViewModel.cancelPlayNext()
         },
         playNextCountdown = uiState.playNextCountdown,
+        preparingNext = uiState.preparingNext,
         onCancelPlayNext = {
             playerViewModel.cancelPlayNext()
         },
@@ -226,7 +228,7 @@ fun VideoPlayerV3Screen(
         },
     ) {
         Box(
-            modifier = Modifier.background(Color.Black),
+            modifier = Modifier.fillMaxSize().background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
             LaunchedEffect(Unit) {
@@ -252,20 +254,24 @@ fun VideoPlayerV3Screen(
                     .aspectRatio(aspectRatio)
                     .align(Alignment.Center),
                 videoPlayer = videoPlayer,
+                mediaGeneration = uiState.mediaGeneration,
+                onFirstFrameRendered = { width, height ->
+                    playerViewModel.onFirstFrameRendered(width, height)
+                },
             )
             DanmakuPlayerCompose(
                 modifier = Modifier
                     .fillMaxSize()
                     // 在之前版本中，设置 DanmakuConfig 透明度后，更改其它弹幕设置后，可能会导致弹幕透明度
                     // 突然变成完全不透明一瞬间，因此这次新版选择直接在此处设置透明度
-                    .alpha(uiState.danmakuState.opacity)
+                    .alpha(if (showPlayNextOverlay) 0f else uiState.danmakuState.opacity)
                     .ifElse(
                         { Prefs.defaultDanmakuMask },
                         Modifier.danmakuMask(currentDanmakuMaskFrame, aspectRatio)
                     ),
                 danmakuPlayer = danmakuPlayer
             )
-            if (showPersistentSeek) {
+            if (showPersistentSeek && !showPlayNextOverlay) {
                 VideoProgressSeek(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -275,6 +281,10 @@ fun VideoPlayerV3Screen(
                     bufferedPercentage = seekerState.value.bufferedPercentage,
                     isPersistentSeek = true
                 )
+            }
+            // 下一条可在底层预渲染首帧；直到 VM 放行开播前始终遮住视频和弹幕。
+            if (showPlayNextOverlay) {
+                Box(Modifier.fillMaxSize().background(Color.Black))
             }
         }
     }

@@ -155,7 +155,7 @@ fun SmallVideoCard(
                     play = data.playString,
                     danmaku = data.danmakuString,
                     time = data.timeString,
-                    badge = data.badge
+                    badge = data.displayBadge
                 )
             }
         }
