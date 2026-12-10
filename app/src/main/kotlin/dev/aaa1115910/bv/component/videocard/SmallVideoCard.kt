@@ -33,6 +33,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
@@ -154,8 +158,7 @@ fun SmallVideoCard(
                     cover = data.cover,
                     play = data.playString,
                     danmaku = data.danmakuString,
-                    time = data.timeString,
-                    badge = data.displayBadge
+                    time = data.timeString
                 )
             }
         }
@@ -163,6 +166,7 @@ fun SmallVideoCard(
         CardInfo(
             modifier = Modifier.fillMaxWidth(),
             title = data.title,
+            isChargingVideo = data.isChargingVideo,
             upName = data.upName,
             pubTime = data.pubTime
         )
@@ -176,8 +180,7 @@ fun CardCover(
     cover: String,
     play: String,
     danmaku: String,
-    time: String,
-    badge: String? = null
+    time: String
 ) {
     Box(
         modifier = modifier
@@ -193,23 +196,6 @@ fun CardCover(
             contentDescription = null,
             contentScale = ContentScale.Crop
         )
-
-        if (!badge.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp)
-                    .clip(MaterialTheme.shapes.extraSmall)
-                    .background(Color(0xFFF0743F))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White
-                )
-            }
-        }
 
         // 渐变遮罩
         Box(
@@ -275,6 +261,7 @@ fun CardCover(
 fun CardInfo(
     modifier: Modifier = Modifier,
     title: String,
+    isChargingVideo: Boolean = false,
     upName: String,
     pubTime: String?
 ) {
@@ -282,13 +269,27 @@ fun CardInfo(
         modifier = modifier
             .padding(vertical = 6.dp)
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth()
-        )
+        if (isChargingVideo) {
+            Text(
+                text = buildAnnotatedString {
+                    withStyle(SpanStyle(color = Color.Red, fontWeight = FontWeight.Bold)) { append("!") }
+                    append(" ")
+                    append(title)
+                },
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
         Spacer(Modifier.height(4.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,

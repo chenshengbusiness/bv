@@ -144,7 +144,6 @@ class VideoPlayerV3ViewModel(
     private var candidateCreatedAt = 0L
     // False while a source is only being prepared: its progress is not watch history.
     private var hasStartedCurrentSource = false
-    private val decoderSupport by lazy { VideoDecoderSupport() }
 
     private val videoPlayerListener = object : VideoPlayerListener {
         override fun onError(error: Exception) {
@@ -837,13 +836,15 @@ class VideoPlayerV3ViewModel(
     }
 
     private fun applyPlaybackData(data: PlayData): PlaybackConfig {
-        val supported = data.dashVideos.filter { it.baseUrl.isNotBlank() && decoderSupport.isSupported(it) }
+        val availableStreams = data.dashVideos.filter {
+            it.baseUrl.isNotBlank() || it.backUrl.any(String::isNotBlank)
+        }
         val selected = selectVideoStream(
-            supported, Prefs.defaultQuality.code, Prefs.defaultVideoCodec,
-            Prefs.enableSmartHighestQuality, decoderSupport::isSupported
-        ) ?: throw IllegalStateException("没有设备支持的可播放视频流，请尝试调整解码设置")
+            availableStreams, Prefs.defaultQuality.code, Prefs.defaultVideoCodec,
+            Prefs.enableSmartHighestQuality
+        ) ?: throw IllegalStateException("B站没有返回包含有效地址的视频流")
         playData = data
-        val resolutions = supported.associate {
+        val resolutions = availableStreams.associate {
             it.quality to Resolution.fromCode(it.quality).getShortDisplayName(BVApp.context)
         }
         val audios = buildList {
@@ -857,7 +858,7 @@ class VideoPlayerV3ViewModel(
             it.copy(
                 availableQuality = resolutions,
                 availableAudio = audios,
-                availableVideoCodec = supported.filter { v -> v.quality == selected.quality }
+                availableVideoCodec = availableStreams.filter { v -> v.quality == selected.quality }
                     .map(::streamCodec).distinct(),
                 mediaProfileState = MediaProfileState(selected.quality, codec, audio)
             )
@@ -924,7 +925,7 @@ class VideoPlayerV3ViewModel(
         }
 
         val actualVideoItem = selectVideoStream(
-            currentPlayData.dashVideos, targetQn, targetCodec, false, decoderSupport::isSupported
+            currentPlayData.dashVideos, targetQn, targetCodec, false
         ) ?: run {
             logger.fWarn { "No available video stream found" }
             return null
@@ -971,7 +972,8 @@ class VideoPlayerV3ViewModel(
                     videoCodec = streamCodec(actualVideoItem)
                 ),
                 availableVideoCodec = currentPlayData.dashVideos
-                    .filter { v -> v.quality == actualVideoItem.quality && decoderSupport.isSupported(v) }
+                    .filter { v -> v.quality == actualVideoItem.quality &&
+                        (v.baseUrl.isNotBlank() || v.backUrl.any(String::isNotBlank)) }
                     .map(::streamCodec).distinct()
             )
         }
@@ -1357,7 +1359,7 @@ class VideoPlayerV3ViewModel(
             video = video.copy(isChargingExclusive = info.isUpowerExclusive == true)
         }
         if (video.isChargingExclusive && data.access != PlaybackAccess.Full) return null
-        if (data.dashVideos.none { it.baseUrl.isNotBlank() && decoderSupport.isSupported(it) }) return null
+        if (data.dashVideos.none { it.baseUrl.isNotBlank() || it.backUrl.any(String::isNotBlank) }) return null
         return VerifiedNext(video, data)
     }
 

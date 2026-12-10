@@ -18,10 +18,6 @@ data class VideoCardData(
     val badge: String? = null,
     val isChargingExclusive: Boolean = false
 ) {
-    val displayBadge: String?
-        get() = when {
-            isChargingBadge(badge) -> badge
-            isChargingExclusive -> "充电专属"
-            else -> badge?.takeIf { it.isNotBlank() && it != "动态" && it != "动态视频" }
-        }
+    val isChargingVideo: Boolean
+        get() = isChargingExclusive || isChargingBadge(badge)
 }

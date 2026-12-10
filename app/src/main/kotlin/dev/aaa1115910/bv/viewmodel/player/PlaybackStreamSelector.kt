@@ -8,15 +8,13 @@ fun selectVideoStream(
     videos: List<DashVideo>,
     preferredQuality: Int,
     preferredCodec: VideoCodec,
-    autoHighest: Boolean,
-    isSupported: (DashVideo) -> Boolean
+    autoHighest: Boolean
 ): DashVideo? {
     val playable = videos.mapNotNull { stream ->
         val url = stream.baseUrl.takeIf { it.isNotBlank() }
             ?: stream.backUrl.firstOrNull { it.isNotBlank() }
             ?: return@mapNotNull null
-        val candidate = if (stream.baseUrl == url) stream else stream.copy(baseUrl = url)
-        candidate.takeIf(isSupported)
+        if (stream.baseUrl == url) stream else stream.copy(baseUrl = url)
     }
     val targetQuality = if (autoHighest) {
         playable.maxOfOrNull { it.quality }

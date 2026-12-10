@@ -30,22 +30,22 @@ class DynamicChargingFlowTest {
     }
 
     @Test
-    fun chargingBadgeTakesPriorityWithoutOverwritingSourceBadge() {
+    fun chargingBadgeMarksTitleWithoutOverwritingSourceBadge() {
         val card = VideoCardData(1, title = "标题", cover = "", upName = "", isChargingExclusive = true)
-        assertEquals("充电专属", card.displayBadge)
-        assertEquals("充电视频", card.copy(badge = "充电视频").displayBadge)
+        assertTrue(card.isChargingVideo)
+        assertTrue(card.copy(badge = "充电视频").isChargingVideo)
         val memberCard = card.copy(badge = "会员")
-        assertEquals("充电专属", memberCard.displayBadge)
+        assertTrue(memberCard.isChargingVideo)
         assertEquals("会员", memberCard.badge)
     }
 
     @Test
     fun ordinaryDynamicBadgeStaysHiddenButMeaningfulBadgeRemains() {
         val card = VideoCardData(1, title = "标题", cover = "", upName = "")
-        assertNull(card.copy(badge = "动态").displayBadge)
-        assertNull(card.copy(badge = "动态视频").displayBadge)
-        assertEquals("会员", card.copy(badge = "会员").displayBadge)
-        assertEquals("充电专属", card.copy(badge = "动态", isChargingExclusive = true).displayBadge)
+        assertFalse(card.copy(badge = "动态").isChargingVideo)
+        assertFalse(card.copy(badge = "动态视频").isChargingVideo)
+        assertFalse(card.copy(badge = "会员").isChargingVideo)
+        assertTrue(card.copy(badge = "动态", isChargingExclusive = true).isChargingVideo)
     }
 
     @Test
