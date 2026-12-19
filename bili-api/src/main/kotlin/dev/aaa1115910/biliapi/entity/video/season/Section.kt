@@ -10,13 +10,17 @@ data class Section(
             Section(
                 id = section.id,
                 title = section.title,
-                episodes = section.episodes.map { Episode.fromEpisode(it) }
+                episodes = section.episodes
+                    .oldestFirstBy { it.arc.pubDate.toLong().takeIf { time -> time > 0 } }
+                    .map { Episode.fromEpisode(it) }
             )
 
         fun fromSection(section: bilibili.app.view.v1.Section) = Section(
             id = section.id,
             title = section.title,
-            episodes = section.episodesList.map { Episode.fromEpisode(it) }
+            episodes = section.episodesList
+                .oldestFirstBy { publicationDateKey(it.coverRightText) }
+                .map { Episode.fromEpisode(it) }
         )
 
         fun fromModule(module: dev.aaa1115910.biliapi.http.entity.season.AppSeasonData.Module) =

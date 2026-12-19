@@ -151,10 +151,12 @@ data class DynamicVideo(
     }
 }
 
-/** 仅识别收费角标文案，不从标题、can_play 或大会员状态推断权限。 */
-fun isChargingBadge(badge: String?): Boolean = badge?.trim() in setOf(
-    "充电专属", "充电视频", "充电专属视频", "充电专享", "充电专享视频"
+private val chargingBadges = setOf(
+    "充电", "充电专属", "充电视频", "充电专属视频", "充电专享", "充电专享视频"
 )
+
+/** 仅识别收费角标文案，不从标题、can_play 或大会员状态推断权限。 */
+fun isChargingBadge(badge: String?): Boolean = badge != null && badge.trim() in chargingBadges
 
 private fun convertStringTimeToSeconds(time: String): Int {
     //部分稿件可能没有时长，Web 接口返回 NaN:NaN:NaN，App 接口返回空字符串

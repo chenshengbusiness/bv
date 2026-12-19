@@ -138,6 +138,7 @@ fun UpSpaceScreen(
                                 VideoInfoActivity.actionStart(
                                     context = context,
                                     aid = video.avid,
+                                    fromUpSpace = true,
                                     proxyArea = ProxyArea.checkProxyArea(video.title)
                                 )
                             },
@@ -148,6 +149,7 @@ fun UpSpaceScreen(
                                 VideoInfoActivity.actionStart(
                                     context = context,
                                     fromController = true,
+                                    fromUpSpace = true,
                                     aid = video.avid
                                 )
                             },

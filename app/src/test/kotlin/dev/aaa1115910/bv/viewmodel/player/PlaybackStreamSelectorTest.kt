@@ -22,23 +22,21 @@ class PlaybackStreamSelectorTest {
     }
 
     @Test
-    fun `automatic quality prefers highest stream reported supported by device`() {
-        val supported = video(120)
-        val unsupported = video(127, VideoCodec.AV1)
+    fun `automatic quality skips higher streams without a usable URL`() {
+        val playable = video(120)
+        val unavailable = video(127, VideoCodec.AV1).copy(baseUrl = "")
         assertEquals(
-            supported,
-            selectVideoStream(listOf(supported, unsupported), 64, VideoCodec.AVC, true) {
-                it.quality != 127
-            }
+            playable,
+            selectVideoStream(listOf(playable, unavailable), 64, VideoCodec.AVC, true)
         )
     }
 
     @Test
-    fun `server highest remains fallback when device probe rejects all streams`() {
-        val highestReturned = video(127, VideoCodec.AV1)
+    fun `automatic quality keeps the highest stream when only its backup URL is available`() {
+        val highestReturned = video(127, VideoCodec.AV1).copy(baseUrl = "", backUrl = listOf("https://example.invalid/backup"))
         assertEquals(
-            highestReturned,
-            selectVideoStream(listOf(video(120), highestReturned), 64, VideoCodec.AVC, true) { false }
+            highestReturned.copy(baseUrl = highestReturned.backUrl.first()),
+            selectVideoStream(listOf(video(120), highestReturned), 64, VideoCodec.AVC, true)
         )
     }
 

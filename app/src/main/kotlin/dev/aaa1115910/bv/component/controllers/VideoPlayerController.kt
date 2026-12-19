@@ -3,11 +3,8 @@ package dev.aaa1115910.bv.component.controllers
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -34,8 +31,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
@@ -628,7 +623,6 @@ fun VideoPlayerController(
         if (showPlayNextOverlay) {
             PlayNextCountdownOverlay(
                 seconds = playNextCountdown,
-                nextVideoTitle = uiState.nextVideoTitle,
                 onCancel = { cancelPlayNextAndExit() }
             )
             return@Box
@@ -800,7 +794,6 @@ fun PlayNextCountdownOverlay(
     modifier: Modifier = Modifier,
     seconds: Int,
     onCancel: () -> Unit,
-    nextVideoTitle: String = "",
 ) {
     BackHandler(onBack = onCancel)
     Box(
@@ -809,34 +802,11 @@ fun PlayNextCountdownOverlay(
             .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.8f)
-                .padding(32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Text(
-                text = nextVideoTitle,
-                style = MaterialTheme.typography.headlineMedium,
-                color = Color.White,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            Text(
-                text = if (seconds > 0) "$seconds 秒后播放" else "正在准备下一条",
-                style = MaterialTheme.typography.titleLarge,
-                color = Color.White
-            )
-
-            Text(
-                text = "按 [返回键] 取消并退出",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.7f)
-            )
-        }
+        Text(
+            text = if (seconds > 0) "$seconds 秒后播放" else "正在准备下一条",
+            style = MaterialTheme.typography.titleLarge,
+            color = Color.White
+        )
     }
 }
 

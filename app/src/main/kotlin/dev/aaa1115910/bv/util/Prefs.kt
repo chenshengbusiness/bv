@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import dev.aaa1115910.biliapi.entity.ApiType
 import dev.aaa1115910.biliapi.http.util.generateBuvid
 import dev.aaa1115910.bv.BVApp
@@ -124,6 +125,7 @@ object Prefs {
         restore = { PlayerType.entries.getOrElse(it) { PlayerType.Media3 } }
     )
     var enableSoftwareVideoDecoder by pref(PrefKeys.prefEnableSoftwareVideoDecoder, false)
+    var reversedUgcSections by pref(PrefKeys.reversedUgcSections, emptySet<String>())
     var actionAfterPlay by pref(
         PrefKeys.prefActionAfterPlayKey,
         ActionAfterPlayItems.PlayNext,
@@ -334,6 +336,7 @@ class PrefDelegate<T, P>(
 }
 
 private object PrefKeys {
+    val reversedUgcSections = stringSetPreferencesKey("reversed_ugc_sections")
     // 账号 & 认证
     val prefIsLoginKey = booleanPreferencesKey("il")
     val prefUidKey = longPreferencesKey("uid")

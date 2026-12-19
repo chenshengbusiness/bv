@@ -20,11 +20,24 @@ data class VideoDetailUiState(
     val favoriteFolders: List<FavoriteFolderMetadata> = emptyList(),
     val videoFavoriteFolderIds: Set<Long> = emptySet()
 ) {
+    val shouldDirectlyPlay: Boolean
+        get() = !fromController && (fromSeason || !showVideoInfo)
+
     val shouldShowLoading: Boolean
         get() = loadingState == VideoInfoState.Loading ||
                 videoDetailState?.redirectToEp == true ||
-                fromSeason ||
-                (!fromController && !showVideoInfo)
+                (shouldDirectlyPlay && loadingState != VideoInfoState.Error)
+}
+
+internal fun VideoDetailState.withSectionOrder(reversedSections: Set<String>): VideoDetailState {
+    val season = ugcSeason ?: return this
+    if (reversedSections.isEmpty()) return this
+    val sections = season.sections.map { section ->
+        if ("${season.id}:${section.id}" in reversedSections) {
+            section.copy(episodes = section.episodes.reversed())
+        } else section
+    }
+    return copy(ugcSeason = season.copy(sections = sections))
 }
 
 data class VideoDetailState(

@@ -19,6 +19,7 @@ import dev.aaa1115910.bv.BVApp
 import dev.aaa1115910.bv.BuildConfig
 import dev.aaa1115910.bv.R
 import dev.aaa1115910.bv.util.Prefs
+import dev.aaa1115910.bv.repository.PlaylistMode
 import dev.aaa1115910.bv.repository.VideoInfoRepository
 import dev.aaa1115910.bv.util.addAllWithMainContext
 import dev.aaa1115910.bv.util.fInfo
@@ -119,7 +120,7 @@ class DynamicViewModel(
 
     fun clearLastPlayedAid() {
         videoInfoRepository.lastPlayedAid = null
-        videoInfoRepository.isTodayUpdatePlayMode = false
+        videoInfoRepository.finishTodayPlayback()
     }
 
     /** 只读查询当前点击项；不初始化播放器，不更新播放列表，不缓存权限。 */
@@ -154,8 +155,7 @@ class DynamicViewModel(
             time.contains("刚刚") || time.contains("分钟前") || time.contains("小时前") || time.contains("今天")
         }
         val videoListItems = todayVideos.map(VideoListItem::fromDynamicVideo)
-        videoInfoRepository.updateVideoList(videoListItems)
-        videoInfoRepository.isTodayUpdatePlayMode = true
+        videoInfoRepository.updateVideoList(videoListItems, PlaylistMode.Today)
     }
 }
 

@@ -258,6 +258,17 @@ fun CardCover(
 }
 
 @Composable
+internal fun rememberChargingTitle(title: String) = remember(title) {
+    buildAnnotatedString {
+        withStyle(SpanStyle(color = Color(0xFFFF7070), fontWeight = FontWeight.Bold)) {
+            append("充电")
+        }
+        append(" ")
+        append(title)
+    }
+}
+
+@Composable
 fun CardInfo(
     modifier: Modifier = Modifier,
     title: String,
@@ -271,11 +282,7 @@ fun CardInfo(
     ) {
         if (isChargingVideo) {
             Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(color = Color.Red, fontWeight = FontWeight.Bold)) { append("!") }
-                    append(" ")
-                    append(title)
-                },
+                text = rememberChargingTitle(title),
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,

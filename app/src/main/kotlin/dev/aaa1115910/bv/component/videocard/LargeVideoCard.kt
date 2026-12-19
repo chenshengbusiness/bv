@@ -29,10 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -127,11 +123,7 @@ fun LargeVideoCard(
             ) {
                 if (data.isChargingVideo) {
                     Text(
-                        text = buildAnnotatedString {
-                            withStyle(SpanStyle(color = Color.Red, fontWeight = FontWeight.Bold)) { append("!") }
-                            append(" ")
-                            append(data.title)
-                        },
+                        text = rememberChargingTitle(data.title),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleLarge

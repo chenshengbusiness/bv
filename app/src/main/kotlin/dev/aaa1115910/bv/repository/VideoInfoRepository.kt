@@ -15,13 +15,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.koin.core.annotation.Single
 
+enum class PlaylistMode { Default, Today, UpSpaceCollection }
+
 @Single
 class VideoInfoRepository(private val videoDetailRepository: VideoDetailRepository) {
     private val _videoList = MutableStateFlow<List<VideoListItem>>(emptyList())
     private val _videoDetailState = MutableStateFlow<VideoDetailState?>(null)
 
     var lastPlayedAid: Long? = null
-    var isTodayUpdatePlayMode: Boolean = false
+    var playlistMode = PlaylistMode.Default
+        private set
+    var playlistGeneration = 0L
+        private set
+    val isTodayUpdatePlayMode get() = playlistMode == PlaylistMode.Today
 
     val videoList = _videoList.asStateFlow()
     val videoDetailState = _videoDetailState.asStateFlow()
@@ -72,8 +78,21 @@ class VideoInfoRepository(private val videoDetailRepository: VideoDetailReposito
         _videoDetailState.update { videoDetailState }
     }
 
-    fun updateVideoList(videoListItem: List<VideoListItem>) {
+    fun updateVideoList(videoListItem: List<VideoListItem>, mode: PlaylistMode = PlaylistMode.Default) {
+        playlistGeneration++
+        playlistMode = mode
         _videoList.update { videoListItem }
+    }
+
+    fun releaseUpSpaceCollection(generation: Long) {
+        // 旧播放器可能晚于新队列的创建才退出。补充分 P 不改变队列归属。
+        if (generation == playlistGeneration && playlistMode == PlaylistMode.UpSpaceCollection) {
+            updateVideoList(emptyList())
+        }
+    }
+
+    fun finishTodayPlayback() {
+        if (isTodayUpdatePlayMode) playlistMode = PlaylistMode.Default
     }
 
     fun updateHistory(progress: Int, lastPlayedCid: Long, aid: Long? = null) {
@@ -83,12 +102,13 @@ class VideoInfoRepository(private val videoDetailRepository: VideoDetailReposito
         }
     }
 
-    fun reset(){
+    fun reset() {
         if (isTodayUpdatePlayMode) return
-        _videoList.update { emptyList() }
         _videoDetailState.update { null }
+        // 直接播放时详情页会立即销毁，UP 主合集由播放器在退出时释放。
+        if (playlistMode == PlaylistMode.UpSpaceCollection) return
+        _videoList.update { emptyList() }
         lastPlayedAid = null
-        isTodayUpdatePlayMode = false
     }
 
     private fun mapToVideoCardData(relatedVideos:List<RelatedVideo>): List<VideoCardData> {

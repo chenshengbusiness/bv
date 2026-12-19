@@ -11,6 +11,7 @@ import dev.aaa1115910.biliapi.repositories.OneClickTripleActionRepository
 import dev.aaa1115910.biliapi.repositories.UserRepository
 import dev.aaa1115910.bv.entity.VideoListItem
 import dev.aaa1115910.bv.entity.proxy.ProxyArea
+import dev.aaa1115910.bv.repository.PlaylistMode
 import dev.aaa1115910.bv.repository.VideoInfoRepository
 import dev.aaa1115910.bv.ui.effect.VideoDetailUiEffect
 import dev.aaa1115910.bv.util.Prefs
@@ -19,9 +20,9 @@ import dev.aaa1115910.bv.util.fInfo
 import dev.aaa1115910.bv.util.fWarn
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.launchIn
@@ -44,39 +45,49 @@ class VideoDetailViewModel(
     private val _uiState = MutableStateFlow(VideoDetailUiState())
     val uiState = _uiState.asStateFlow()
 
-    private val _uiEffect = MutableSharedFlow<VideoDetailUiEffect>()
-    val uiEvent = _uiEffect.asSharedFlow()
+    private val _uiEffect = Channel<VideoDetailUiEffect>(Channel.BUFFERED)
+    val uiEvent = _uiEffect.receiveAsFlow()
 
     private var mProxyArea: ProxyArea = ProxyArea.MainLand
+
+    private lateinit var navigation: VideoDetailNavigation
+    private var fromUpSpace = false
 
     fun init(
         aid: Long,
         fromSeason: Boolean = false,
         fromController: Boolean = false,
-        proxyArea: ProxyArea = ProxyArea.MainLand
+        proxyArea: ProxyArea = ProxyArea.MainLand,
+        fromUpSpace: Boolean = false
     ) {
+        if (::navigation.isInitialized) return
+        this.fromUpSpace = fromUpSpace
         mProxyArea = proxyArea
-        val shouldDirectlyPlay = !fromController && (fromSeason || !Prefs.showVideoInfo)
+        val showVideoInfo = Prefs.showVideoInfo
 
         _uiState.update {
             it.copy(
-                showVideoInfo = Prefs.showVideoInfo,
+                showVideoInfo = showVideoInfo,
                 fromSeason = fromSeason,
                 fromController = fromController
             )
         }
 
-        // 先监听detail流
+        navigation = VideoDetailNavigation(_uiState.value.shouldDirectlyPlay)
         videoInfoRepository.videoDetailState
             .filter { it?.aid == aid }
             .onEach { newState ->
                 if (newState == null) return@onEach
 
-                // 如果是PGC，则跳转至SeasonInfo
-                if (newState.redirectToEp) {
+                // 播放器和其他详情页也会刷新同一条视频数据。
+                val targetCid = newState.lastPlayedCid.takeIf { it != 0L }
+                    ?: newState.pages.firstOrNull()?.cid
+                val action = navigation.onDetail(newState.redirectToEp, targetCid != null)
+                if (action == VideoDetailNavigation.Action.Ignore) return@onEach
+                if (action == VideoDetailNavigation.Action.Season) {
                     logger.fInfo { "Redirect to season info" }
 
-                    _uiEffect.emit(
+                    _uiEffect.send(
                         VideoDetailUiEffect.LaunchSeasonInfoActivity(
                             seasonId = null,
                             epid = newState.epid,
@@ -86,19 +97,17 @@ class VideoDetailViewModel(
                     return@onEach
                 }
 
+                val orderedDetail = newState.withSectionOrder(Prefs.reversedUgcSections)
                 _uiState.update {
                     it.copy(
-                        videoDetailState = newState,
+                        videoDetailState = orderedDetail,
                         loadingState = VideoInfoState.Success
                     )
                 }
 
-                if (shouldDirectlyPlay) {
-                    val targetCid = newState.lastPlayedCid.takeIf { it != 0L }
-                        ?: newState.pages.firstOrNull()?.cid
-
+                if (action == VideoDetailNavigation.Action.Play) {
                     if (targetCid != null) {
-                        _uiEffect.emit(VideoDetailUiEffect.DirectlyPlay(targetCid))
+                        _uiEffect.send(VideoDetailUiEffect.DirectlyPlay(targetCid))
                     } else {
                         _uiState.update {
                             it.copy(loadingState = VideoInfoState.Error, errorTip = "视频不存在")
@@ -117,25 +126,42 @@ class VideoDetailViewModel(
         loadVideoDetail(aid)
     }
 
-    fun updateVideoList(sectionIndex: Int) {
-        if (videoInfoRepository.isTodayUpdatePlayMode) return
-        val videoDetail = _uiState.value.videoDetailState ?: return
+    fun reverseSection(sectionIndex: Int) {
+        val detail = _uiState.value.videoDetailState ?: return
+        val season = detail.ugcSeason ?: return
+        val section = season.sections.getOrNull(sectionIndex) ?: return
+        val key = "${season.id}:${section.id}"
+        val saved = Prefs.reversedUgcSections
+        Prefs.reversedUgcSections = if (key in saved) saved - key else saved + key
+        // 当前显示的是已经应用过设置的顺序，只反转刚选中的分组。
+        _uiState.update { it.copy(videoDetailState = detail.withSectionOrder(setOf(key))) }
+    }
 
-        val partVideoList =
-            videoDetail.ugcSeason?.sections?.get(sectionIndex)?.episodes?.mapIndexed { _, episode ->
-                VideoListItem(
-                    aid = episode.aid,
-                    cid = episode.cid,
-                    title = episode.title,
-                    cover = episode.cover
-                )
-            }
-        videoInfoRepository.updateVideoList(partVideoList ?: emptyList())
+    fun updateVideoList(sectionIndex: Int) {
+        val videoDetail = _uiState.value.videoDetailState ?: return
+        val section = videoDetail.ugcSeason?.sections?.getOrNull(sectionIndex) ?: return
+        val items = section.episodes.filter { it.aid > 0 }.map { episode ->
+            VideoListItem(
+                aid = episode.aid,
+                cid = episode.cid,
+                title = episode.title,
+                cover = episode.cover,
+                ugcPages = videoDetail.pages.takeIf { episode.aid == videoDetail.aid && it.isNotEmpty() },
+                isChargingExclusive = episode.aid == videoDetail.aid && videoDetail.isUpowerExclusive
+            )
+        }
+        setPlaylist(items, isCollection = true)
     }
 
     fun updateVideoList(videoListItem: List<VideoListItem>) {
-        if (videoInfoRepository.isTodayUpdatePlayMode) return
-        videoInfoRepository.updateVideoList(videoListItem)
+        setPlaylist(videoListItem, isCollection = false)
+    }
+
+    private fun setPlaylist(items: List<VideoListItem>, isCollection: Boolean) {
+        // 仅在真正发起播放时切换队列，浏览 UP 主主页或详情不影响原来的动态连播。
+        if (videoInfoRepository.isTodayUpdatePlayMode && !fromUpSpace) return
+        val mode = if (fromUpSpace && isCollection) PlaylistMode.UpSpaceCollection else PlaylistMode.Default
+        videoInfoRepository.updateVideoList(items, mode)
     }
 
     fun setFollow(follow: Boolean) {
@@ -178,7 +204,7 @@ class VideoDetailViewModel(
                 )
             }.onFailure {
                 logger.fInfo { "Update video to favorite folder failed: ${it.stackTraceToString()}" }
-                _uiEffect.emit(VideoDetailUiEffect.ShowToast(it.message ?: "unknown error"))
+                _uiEffect.send(VideoDetailUiEffect.ShowToast(it.message ?: "unknown error"))
             }.onSuccess {
                 logger.fInfo { "Update video to favorite folder success" }
                 _uiState.update {
@@ -236,7 +262,7 @@ class VideoDetailViewModel(
                 }
             }.onFailure { throwable ->
                 logger.fInfo { "Update video liked status failed: ${throwable.message}" }
-                _uiEffect.emit(VideoDetailUiEffect.ShowToast("点赞失败:${throwable.message ?: "unknown error"}"))
+                _uiEffect.send(VideoDetailUiEffect.ShowToast("点赞失败:${throwable.message ?: "unknown error"}"))
             }
         }
     }
@@ -260,7 +286,7 @@ class VideoDetailViewModel(
                 }
             }.onFailure { throwable ->
                 logger.fInfo { "Send video coin failed: ${throwable.message}" }
-                _uiEffect.emit(VideoDetailUiEffect.ShowToast("投币失败:${throwable.message ?: "unknown error"}"))
+                _uiEffect.send(VideoDetailUiEffect.ShowToast("投币失败:${throwable.message ?: "unknown error"}"))
             }
         }
     }
@@ -294,11 +320,11 @@ class VideoDetailViewModel(
                             } ?: currentState.videoFavoriteFolderIds
                         )
                     }
-                    _uiEffect.emit(VideoDetailUiEffect.ShowToast("一键三连"))
+                    _uiEffect.send(VideoDetailUiEffect.ShowToast("一键三连"))
                 }
             }.onFailure { throwable ->
                 logger.fInfo { "Send video one click triple action failed: ${throwable.message}" }
-                _uiEffect.emit(VideoDetailUiEffect.ShowToast("一键三连失败:${throwable.message ?: "unknown error"}"))
+                _uiEffect.send(VideoDetailUiEffect.ShowToast("一键三连失败:${throwable.message ?: "unknown error"}"))
             }
         }
     }
@@ -339,8 +365,11 @@ class VideoDetailViewModel(
             logger.info { "Get season id from biliplus: $seasonId ($area)" }
 
             if (seasonId != null) {
+                if (navigation.onDetail(redirectToEp = true) == VideoDetailNavigation.Action.Ignore) {
+                    return@runCatching true
+                }
                 logger.fInfo { "Redirect to season $seasonId" }
-                _uiEffect.emit(
+                _uiEffect.send(
                     VideoDetailUiEffect.LaunchSeasonInfoActivity(
                         seasonId = seasonId,
                         epid = null,

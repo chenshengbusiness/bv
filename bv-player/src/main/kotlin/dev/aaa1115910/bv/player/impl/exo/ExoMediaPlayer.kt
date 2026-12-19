@@ -106,11 +106,11 @@ class ExoMediaPlayer(
             }
 
             override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-                // A high bitrate source may hit the byte budget before the normal time threshold.
-                // Allow READY at that cap; the ViewModel still owns the five-second play gate.
                 return normalLoadControl.shouldStartPlayback(parameters) ||
-                    (preparingOnly && parameters.bufferedDurationUs > 0 &&
-                        normalLoadControl.allocator.totalBytesAllocated >= PreparationBufferBudget.MAX_BYTES)
+                    preparationBudget.readyAtLimit(
+                        preparingOnly, parameters.bufferedDurationUs,
+                        normalLoadControl.allocator.totalBytesAllocated
+                    )
             }
         }
 
@@ -181,7 +181,7 @@ class ExoMediaPlayer(
     }
 
     override fun stop() {
-        mPlayer?.stop()
+        reset()
     }
 
     override fun reset() {

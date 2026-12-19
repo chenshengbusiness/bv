@@ -170,7 +170,7 @@ fun VideoInfoScreen(
         targetPartTitle: String,
         isFromSeason: Boolean
     ) {
-        val videoDetailState = uiState.videoDetailState ?: return
+        val videoDetailState = videoDetailViewModel.uiState.value.videoDetailState ?: return
 
         val playedTime = if (targetCid == videoDetailState.lastPlayedCid) {
             videoDetailState.lastPlayedTime * 1000
@@ -179,7 +179,7 @@ fun VideoInfoScreen(
         }
 
         // 播放其他avid时更新视频详情
-        if (lastPlayedAid != targetAid) {
+        if (targetAid != videoDetailState.aid && lastPlayedAid != targetAid) {
             videoDetailViewModel.loadVideoDetail(targetAid)
             lastPlayedAid = targetAid
         }
@@ -197,7 +197,7 @@ fun VideoInfoScreen(
     }
 
     fun playCurrentVideo(cid: Long? = null) {
-        val videoDetailState = uiState.videoDetailState ?: return
+        val videoDetailState = videoDetailViewModel.uiState.value.videoDetailState ?: return
         val targetCid = cid ?: videoDetailState.cid
 
         val ugcSeason = videoDetailState.ugcSeason
@@ -414,6 +414,7 @@ fun VideoInfoScreen(
                                         lastPlayedCid = videoDetailState.lastPlayedCid,
                                         lastPlayedTime = videoDetailState.lastPlayedTime,
                                         enableUgcListDialog = section.episodes.size > 5,
+                                        onReverse = { videoDetailViewModel.reverseSection(index) },
                                         onClick = { aid, cid ->
                                             logger.fInfo { "Click ugc season part: [av:$aid, cid:$cid]" }
 
@@ -979,6 +980,7 @@ fun VideoUgcSeasonRow(
     lastPlayedCid: Long = 0,
     lastPlayedTime: Int = 0,
     enableUgcListDialog: Boolean = false,
+    onReverse: () -> Unit,
     onClick: (avid: Long, cid: Long) -> Unit
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -1019,6 +1021,14 @@ fun VideoUgcSeasonRow(
                             imageVector = Icons.Rounded.ViewModule,
                             contentDescription = null
                         )
+                    }
+                }
+            }
+
+            if (episodes.size > 1) {
+                item(key = "reverse") {
+                    VideoPartRowButton(onClick = onReverse) {
+                        Text("反转", fontSize = 14.sp)
                     }
                 }
             }
@@ -1179,22 +1189,16 @@ private fun VideoUgcListDialog(
 ) {
     val scope = rememberCoroutineScope()
 
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
-    val tabCount by remember { mutableIntStateOf(ceil(episodes.size / 20.0).toInt()) }
-    val selectedVideoPart = remember { mutableStateListOf<Episode>() }
+    var selectedTabIndex by remember(episodes) { mutableIntStateOf(0) }
+    val tabCount = (episodes.size + 19) / 20
+    val selectedVideoPart = remember(episodes, selectedTabIndex) {
+        val start = selectedTabIndex * 20
+        episodes.subList(start, minOf(start + 20, episodes.size))
+    }
 
     val tabRowFocusRequester = remember { FocusRequester() }
     val videoListFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyGridState()
-
-    LaunchedEffect(selectedTabIndex) {
-        val fromIndex = selectedTabIndex * 20
-        var toIndex = (selectedTabIndex + 1) * 20
-        if (toIndex >= episodes.size) {
-            toIndex = episodes.size
-        }
-        selectedVideoPart.swapListWithMainContext(episodes.subList(fromIndex, toIndex))
-    }
 
     LaunchedEffect(show) {
         if (show && tabCount > 1) tabRowFocusRequester.requestFocus(scope)

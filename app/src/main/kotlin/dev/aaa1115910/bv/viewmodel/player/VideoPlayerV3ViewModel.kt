@@ -10,7 +10,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
@@ -50,6 +49,7 @@ import dev.aaa1115910.bv.player.AbstractVideoPlayer
 import dev.aaa1115910.bv.player.VideoPlayerListener
 import dev.aaa1115910.bv.player.VideoPlayerOptions
 import dev.aaa1115910.bv.player.impl.exo.ExoPlayerFactory
+import dev.aaa1115910.bv.repository.PlaylistMode
 import dev.aaa1115910.bv.repository.VideoInfoRepository
 import dev.aaa1115910.bv.screen.settings.content.ActionAfterPlayItems
 import dev.aaa1115910.bv.ui.effect.PlayerUiEffect
@@ -106,8 +106,11 @@ class VideoPlayerV3ViewModel(
         private set
     var danmakuPlayer: DanmakuPlayer? by mutableStateOf(null)
         private set
+    var isLooping by mutableStateOf(false)
+        private set
 
     private var playData: PlayData? = null
+    private val initialPlaylistGeneration = videoInfoRepository.playlistGeneration
 
     private val detachedWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -140,10 +143,13 @@ class VideoPlayerV3ViewModel(
     private var transitionDone: CompletableDeferred<Unit>? = null
     private var candidateJob: Deferred<VerifiedNext?>? = null
     private var previewJob: Job? = null
+    private var lastPreviewCheckMs = 0L
     private var candidateKey: CandidateKey? = null
     private var candidateCreatedAt = 0L
     // False while a source is only being prepared: its progress is not watch history.
     private var hasStartedCurrentSource = false
+    private var hostPaused = false
+    private var pendingCountdownMs: Long? = null
 
     private val videoPlayerListener = object : VideoPlayerListener {
         override fun onError(error: Exception) {
@@ -153,6 +159,7 @@ class VideoPlayerV3ViewModel(
                 failNextPreparation(error.message ?: "下一条准备失败")
                 return
             }
+            if (candidateJob != null) cancelPlayNext()
             _uiState.update {
                 it.copy(
                     playerState = PlayerState.Error(
@@ -181,7 +188,7 @@ class VideoPlayerV3ViewModel(
         override fun onPlay() {
             logger.info { "onPlay" }
             PlaybackDiagnostics.recordEvent("play", playerSnapshot())
-            if (_uiState.value.preparingNext) {
+            if (_uiState.value.preparingNext || hostPaused) {
                 videoPlayer?.pause()
                 return
             }
@@ -354,18 +361,57 @@ class VideoPlayerV3ViewModel(
         videoPlayer = newVideoPlayer
     }
 
+    fun onHostPaused() {
+        if (hostPaused || videoPlayer == null) return
+        hostPaused = true
+        // 离开倒计时只记录剩余时间，不保留下一条的媒体源和账号授权结果。
+        val remaining = nextGate.remainingDelayMs(SystemClock.elapsedRealtime())
+        cancelPlayNext()
+        pendingCountdownMs = remaining
+        videoPlayer?.pause()
+        danmakuPlayer?.pause()
+        stopSeekerUpdater()
+        clockUpdateJob?.cancel()
+    }
+
+    fun onHostResumed() {
+        if (!hostPaused || videoPlayer == null) return
+        hostPaused = false
+        startClockUpdater()
+        val remaining = pendingCountdownMs
+        pendingCountdownMs = null
+        if (remaining != null) startNextEpisodeCountdown(remaining)
+        else startSeekerUpdater()
+    }
+
+    private fun cancelSourceJobs() {
+        loadVideoJob?.cancel()
+        loadVideoJob = null
+        detailJob?.cancel()
+        detailJob = null
+        subtitleJob?.cancel()
+        subtitleJob = null
+        backToStartCountdownJob?.cancel()
+        previewTipCountdownJob?.cancel()
+        stopSeekerUpdater()
+        playData = null
+        _seekerState.value = SeekerState()
+    }
+
     fun detachPlayer() {
+        val player = videoPlayer ?: return
         PlaybackDiagnostics.recordEvent("detach_player", playerSnapshot())
         syncProgress(scope = detachedWorkScope, isDetaching = true)
+        player.setPlayerEventListener(null)
         cancelPlayNext()
-        loadVideoJob?.cancel()
-        detailJob?.cancel()
-        subtitleJob?.cancel()
-        stopSeekerUpdater()
+        cancelSourceJobs()
+        clockUpdateJob?.cancel()
         hasStartedCurrentSource = false
-        videoPlayer?.setPlayerEventListener(null)
-        videoPlayer?.release()
+        player.release()
         videoPlayer = null
+        releaseDanmakuPlayer()
+        videoInfoRepository.releaseUpSpaceCollection(initialPlaylistGeneration)
+        _uiState.value = PlayerUiState()
         PlaybackDiagnostics.finishCurrent("detach_player")
     }
 
@@ -374,7 +420,7 @@ class VideoPlayerV3ViewModel(
         initDanmakuConfig()
     }
 
-    fun releaseDanmakuPlayer() {
+    private fun releaseDanmakuPlayer() {
         PlaybackDiagnostics.recordEvent("release_danmaku")
         danmakuPlayer?.release()
         danmakuPlayer = null
@@ -383,7 +429,6 @@ class VideoPlayerV3ViewModel(
     override fun onCleared() {
         super.onCleared()
         detachPlayer()
-        releaseDanmakuPlayer()
     }
 
     fun loadSubtitle(id: Long) {
@@ -478,7 +523,7 @@ class VideoPlayerV3ViewModel(
                 if (currentPosition > 0) {
                     player.seekTo(currentPosition)
                 }
-                player.start()
+                resumePlayback()
             }
         }
     }
@@ -555,6 +600,10 @@ class VideoPlayerV3ViewModel(
      */
     fun checkAndPlayNext() {
         if (_uiState.value.preparingNext) return
+        if (isLooping) {
+            backToStart()
+            return
+        }
         if (!videoInfoRepository.isTodayUpdatePlayMode) {
             when (Prefs.actionAfterPlay) {
                 ActionAfterPlayItems.Pause -> return
@@ -568,17 +617,27 @@ class VideoPlayerV3ViewModel(
         startNextEpisodeCountdown()
     }
 
-    /** Only check a few nearby candidates, and only when the preview can actually appear. */
+    fun toggleLoop() {
+        if (_uiState.value.preparingNext) return
+        isLooping = !isLooping
+        if (isLooping) cancelPlayNext()
+    }
+
+    /** 进度条每 100ms 刷新，预告无须同频重建候选列表和协程。 */
     private fun updateNextVideoPreview() {
         val player = videoPlayer ?: return
-        if (_uiState.value.preparingNext || !player.isPlaying || player.duration <= 0 ||
+        if (hostPaused || isLooping || _uiState.value.preparingNext || !player.isPlaying || player.duration <= 0 ||
             player.duration - player.currentPosition !in 1..10_000
         ) return
+        val now = SystemClock.elapsedRealtime()
+        if (previewJob?.isActive == true || (previewJob != null && now - lastPreviewCheckMs < 1_000)) return
+        lastPreviewCheckMs = now
         if (!videoInfoRepository.isTodayUpdatePlayMode &&
             Prefs.actionAfterPlay !in listOf(ActionAfterPlayItems.PlayNext, ActionAfterPlayItems.PlayRelated)
         ) return
-        if (previewJob?.isActive == true) return
+        val previous = candidateJob
         val request = nextCandidateRequest()
+        if (previous === request && previewJob != null) return
         val sourceAid = _uiState.value.aid
         val sourceCid = _uiState.value.cid
         previewJob = viewModelScope.launch {
@@ -619,10 +678,15 @@ class VideoPlayerV3ViewModel(
 
     fun cancelPlayNext() {
         val wasPreparing = _uiState.value.preparingNext
+        pendingCountdownMs = null
         nextGate.cancel()
         playNextCountdownJob?.cancel()
+        playNextCountdownJob = null
+        transitionDone?.cancel()
+        transitionDone = null
         candidateJob?.cancel()
         previewJob?.cancel()
+        previewJob = null
         candidateJob = null
         candidateKey = null
         preparedNext = null
@@ -648,6 +712,7 @@ class VideoPlayerV3ViewModel(
     }
 
     fun backToStart() {
+        if (candidateJob != null) cancelPlayNext()
         backToStartCountdownJob?.cancel()
         _uiState.update { it.copy(showBackToStart = false) }
 
@@ -662,7 +727,7 @@ class VideoPlayerV3ViewModel(
      */
     fun startSeekerUpdater() {
         // 防止重复启动
-        if (seekerUpdateJob?.isActive == true) return
+        if (hostPaused || seekerUpdateJob?.isActive == true) return
 
         seekerUpdateJob = viewModelScope.launch(Dispatchers.Main) {
             while (isActive) {
@@ -673,6 +738,10 @@ class VideoPlayerV3ViewModel(
     }
 
     fun seekToTime(time: Long) {
+        if (hostPaused || _uiState.value.preparingNext) return
+        if (candidateJob != null && (videoPlayer?.duration ?: 0L) - time > 10_000L) {
+            cancelPlayNext()
+        }
         videoPlayer?.seekTo(time)
         _seekerState.update { it.copy(currentTime = time) }
         danmakuPlayer?.seekTo(time)
@@ -684,10 +753,8 @@ class VideoPlayerV3ViewModel(
         syncProgress(viewModelScope)
         hasStartedCurrentSource = false
         cancelPlayNext()
-        loadVideoJob?.cancel()
-        detailJob?.cancel()
-        subtitleJob?.cancel()
-        videoPlayer?.pause()
+        cancelSourceJobs()
+        videoPlayer?.reset()
         videoInfoRepository.lastPlayedAid = newVideo.aid
 
         val state = _uiState.value
@@ -723,6 +790,8 @@ class VideoPlayerV3ViewModel(
                 fromSeason = newVideo.epid != null && newVideo.epid != 0,
                 mediaGeneration = it.mediaGeneration + 1,
                 isBuffering = true,
+                showBackToStart = false,
+                showPreviewTip = false,
                 videoShot = null,
                 danmakuMask = null,
                 subtitleList = emptyList(),
@@ -753,10 +822,13 @@ class VideoPlayerV3ViewModel(
                 if (targetCid == 0L) {
                     logger.info { "Cid is 0, loading video detail for aid $avid..." }
                     videoInfoRepository.loadVideoDetail(avid, Prefs.apiType)
+                    currentCoroutineContext().ensureActive()
                     val detail = videoInfoRepository.videoDetailState.value
                     if (detail != null && detail.aid == avid) {
                         targetCid = detail.cid
-                        _uiState.update { it.copy(cid = targetCid) }
+                        withContext(Dispatchers.Main) {
+                            _uiState.update { it.copy(cid = targetCid) }
+                        }
                     } else {
                         throw IllegalStateException("无法获取视频的 CID")
                     }
@@ -768,11 +840,14 @@ class VideoPlayerV3ViewModel(
             } catch (e: CancellationException) {
                 throw e // 让结构化并发正常取消，不作为播放错误处理
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 logger.error(e) { "Loading video data error: $e" }
                 PlaybackDiagnostics.recordError(e.stackTraceToString())
 
-                _uiState.update {
-                    it.copy(playerState = PlayerState.Error(e.stackTraceToString()))
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(playerState = PlayerState.Error(e.stackTraceToString()))
+                    }
                 }
             }
         }
@@ -982,6 +1057,10 @@ class VideoPlayerV3ViewModel(
         return MediaUrls(videoUrl, audioUrl)
     }
 
+    fun resumePlayback() {
+        if (!hostPaused && !_uiState.value.preparingNext) videoPlayer?.start()
+    }
+
     private fun executePlayback(mediaUrls: MediaUrls) {
         val player = videoPlayer ?: run {
             logger.error { "VideoPlayer is not initialized!" }
@@ -992,7 +1071,7 @@ class VideoPlayerV3ViewModel(
         PlaybackDiagnostics.recordEvent("prepare")
         player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
         player.prepare()
-        player.start()
+        resumePlayback()
     }
 
     fun onFirstFrameRendered(width: Int, height: Int) {
@@ -1102,13 +1181,18 @@ class VideoPlayerV3ViewModel(
         }
 
         if (!Prefs.incognitoMode) {
+            // 退出后的进度上报不应继续持有整集的缩略图、字幕或弹幕蒙版。
+            val history = state.copy(
+                videoShot = null, danmakuMask = null, subtitleList = emptyList(),
+                subtitleData = emptyList(), relatedVideos = emptyList(), availableVideoList = emptyList()
+            )
             heartbeatJob?.cancel()
             heartbeatJob = scope.launch(Dispatchers.IO) {
                 try {
                     if (isDetaching) {
-                        withTimeout(3000L) { uploadHistory(state, reportTime) }
+                        withTimeout(3000L) { uploadHistory(history, reportTime) }
                     } else {
-                        uploadHistory(state, reportTime)
+                        uploadHistory(history, reportTime)
                     }
                 } catch (e: Exception) {
                     logger.warn { "Failed to upload history: $e" }
@@ -1283,27 +1367,15 @@ class VideoPlayerV3ViewModel(
 
     private fun nextCandidates(): List<VideoListItem> {
         val state = _uiState.value
-        if (!videoInfoRepository.isTodayUpdatePlayMode &&
+        if (videoInfoRepository.playlistMode == PlaylistMode.Default &&
             Prefs.actionAfterPlay == ActionAfterPlayItems.PlayRelated && state.relatedVideos.isNotEmpty()
         ) {
-            return state.relatedVideos.take(5).map {
+            return state.relatedVideos.asSequence().map {
                 VideoListItem(it.avid, it.cid ?: 0, it.epId, title = it.title, cover = it.cover,
-                    isChargingExclusive = it.isChargingExclusive)
-            }
+                    isChargingExclusive = it.isChargingVideo)
+            }.autoplayCandidates()
         }
-        val index = state.availableVideoList.indexOfFirst { it.aid == state.aid }
-        if (index == -1) return emptyList()
-        val current = state.availableVideoList[index]
-        val pages = current.ugcPages.orEmpty()
-        val pageIndex = pages.indexOfFirst { it.cid == state.cid }
-        return buildList {
-            if (pageIndex >= 0) {
-                pages.drop(pageIndex + 1).take(5).forEach {
-                    add(current.copy(cid = it.cid, title = it.title))
-                }
-            }
-            addAll(state.availableVideoList.drop(index + 1).take(5))
-        }.take(5)
+        return state.availableVideoList.nextInPlaylist(state.aid, state.cid)
     }
 
     private fun currentCandidateKey(candidates: List<VideoListItem>) = CandidateKey(
@@ -1346,19 +1418,18 @@ class VideoPlayerV3ViewModel(
         // A missing cid needs metadata, not a mutation of the current detail/history repository.
         if (video.cid == 0L) {
             val info = BiliHttpApi.getVideoInfo(av = video.aid, sessData = key.session).getResponseData()
-            video = video.copy(cid = info.cid,
-                isChargingExclusive = video.isChargingExclusive || info.isUpowerExclusive == true)
+            if (info.isUpowerExclusive == true) return null
+            video = video.copy(cid = info.cid)
         }
         if (video.cid == 0L) return null
         val data = fetchPlayData(video.aid, video.cid, video.epid ?: 0, key.api, key.area,
             fromSeason = video.epid != null && video.epid != 0)
         currentCoroutineContext().ensureActive()
         if (data.needPay || data.access == PlaybackAccess.Preview || data.access == PlaybackAccess.Denied) return null
-        if (data.access == PlaybackAccess.Unknown && !video.isChargingExclusive) {
+        if (data.access == PlaybackAccess.Unknown && candidate.cid != 0L) {
             val info = BiliHttpApi.getVideoInfo(av = video.aid, sessData = key.session).getResponseData()
-            video = video.copy(isChargingExclusive = info.isUpowerExclusive == true)
+            if (info.isUpowerExclusive == true) return null
         }
-        if (video.isChargingExclusive && data.access != PlaybackAccess.Full) return null
         if (data.dashVideos.none { it.baseUrl.isNotBlank() || it.backUrl.any(String::isNotBlank) }) return null
         return VerifiedNext(video, data)
     }
@@ -1395,6 +1466,10 @@ class VideoPlayerV3ViewModel(
 
     private fun startNextEpisodeCountdown(delayMs: Long = 5_000) {
         if (videoPlayer == null || _uiState.value.preparingNext) return
+        if (hostPaused) {
+            pendingCountdownMs = delayMs
+            return
+        }
         // Capture and report the old source BEFORE replacing it. Prepared sources never report history.
         syncProgress(viewModelScope)
         hasStartedCurrentSource = false
@@ -1409,33 +1484,26 @@ class VideoPlayerV3ViewModel(
                 showPreviewTip = false, isBuffering = false, playerState = PlayerState.Ended,
                 videoShot = null, danmakuMask = null, subtitleList = emptyList(), subtitleData = emptyList())
         }
-        stopSeekerUpdater()
-        backToStartCountdownJob?.cancel()
-        previewTipCountdownJob?.cancel()
         previewJob?.cancel()
-        subtitleJob?.cancel()
-        detailJob?.cancel()
-        val oldLoad = loadVideoJob
-        oldLoad?.cancel()
-        videoPlayer?.pause()
-        // Frees the old media source/allocator; the player and its network client remain reusable.
+        previewJob = null
+        // 取消旧资源任务后直接准备新媒体，不让旧缩略图或弹幕请求占用倒计时。
+        cancelSourceJobs()
         videoPlayer?.reset()
-        playData = null
         releaseDanmakuPlayer()
-        _seekerState.value = SeekerState()
         playNextCountdownJob = viewModelScope.launch {
             launch {
                 while (nextGate.isCurrent(ticket)) {
-                    val seconds = nextGate.remainingSeconds(SystemClock.elapsedRealtime())
+                    val now = SystemClock.elapsedRealtime()
+                    val seconds = nextGate.remainingSeconds(now)
                     _uiState.update { it.copy(playNextCountdown = seconds) }
                     tryStartPreparedNext()
-                    if (seconds == 0) break
-                    delay(1_000)
+                    val remaining = nextGate.remainingDelayMs(now) ?: break
+                    if (remaining == 0L) break
+                    delay(remaining.coerceAtMost(1_000L))
                 }
             }
             try {
                 withTimeout(40_000) {
-                    oldLoad?.join()
                     val next = request.await()
                     if (!nextGate.isCurrent(ticket)) return@withTimeout
                     if (next == null) {
@@ -1509,6 +1577,7 @@ class VideoPlayerV3ViewModel(
             }
         }
         transitionDone?.complete(Unit)
+        transitionDone = null
     }
 
     private fun failNextPreparation(message: String) {

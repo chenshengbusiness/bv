@@ -80,6 +80,8 @@ class VideoPlayerV3Activity : ComponentActivity() {
             }
         }
 
+        // 配置变化时由保留的 ViewModel 继续持有播放器，避免重复创建解码器和缓冲区。
+        if (playerViewModel.videoPlayer != null) return
         // 初始化viewmodel参数
         initViewModelFromIntent()
         // 初始化播放器
@@ -92,6 +94,7 @@ class VideoPlayerV3Activity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        playerViewModel.onHostResumed()
 
         // 视频全屏播放，隐藏状态栏
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -111,10 +114,8 @@ class VideoPlayerV3Activity : ComponentActivity() {
 
         if (isFinishing) {
             playerViewModel.detachPlayer()
-            playerViewModel.releaseDanmakuPlayer()
         } else {
-            playerViewModel.videoPlayer?.pause()
-            playerViewModel.danmakuPlayer?.pause()
+            playerViewModel.onHostPaused()
         }
     }
 
@@ -126,7 +127,6 @@ class VideoPlayerV3Activity : ComponentActivity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isFinishing) {
             playerViewModel.detachPlayer()
-            playerViewModel.releaseDanmakuPlayer()
         }
     }
 

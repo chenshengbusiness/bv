@@ -53,16 +53,14 @@ fun VideoPlayerV3Screen(
     val videoPlayer = playerViewModel.videoPlayer
     val danmakuPlayer = playerViewModel.danmakuPlayer
 
-    val maskFinder = remember { DanmakuMaskFinder() }
     var currentDanmakuMaskFrame: DanmakuMaskFrame? by remember { mutableStateOf(null) }
 
-    var isLooping by remember { mutableStateOf(false) }
     var showPersistentSeek by remember { mutableStateOf(Prefs.showPersistentSeek) }
     val uiState by playerViewModel.uiState.collectAsState()
     val showPlayNextOverlay = uiState.preparingNext || uiState.playNextCountdown > 0
     val seekerState = playerViewModel.seekerState.collectAsState()
 
-    val videoShotCache by remember(uiState.videoShot) { mutableStateOf(VideoShotImageCache()) }
+    val videoShotCache = remember(uiState.videoShot) { VideoShotImageCache() }
 
     LaunchedEffect(Unit) {
         playerViewModel.uiEffect.collect { effect ->
@@ -71,14 +69,7 @@ fun VideoPlayerV3Screen(
                     (context as Activity).finish()
                 }
 
-                PlayerUiEffect.PlayEnded -> {
-                    if (isLooping) {
-                        playerViewModel.backToStart()
-                        return@collect
-                    }
-
-                    playerViewModel.checkAndPlayNext()
-                }
+                PlayerUiEffect.PlayEnded -> playerViewModel.checkAndPlayNext()
             }
         }
     }
@@ -95,15 +86,10 @@ fun VideoPlayerV3Screen(
 
     // 弹幕防遮挡蒙版更新
     LaunchedEffect(uiState.danmakuState.maskEnabled, uiState.danmakuMask) {
-        if (!uiState.danmakuState.maskEnabled || uiState.danmakuMask == null) {
-            currentDanmakuMaskFrame = null
-            return@LaunchedEffect
-        }
-
-        // 当 mask 列表变化（如切集）或开关变化时，重置查找器缓存
-        maskFinder.reset()
-
+        currentDanmakuMaskFrame = null
+        if (!uiState.danmakuState.maskEnabled) return@LaunchedEffect
         val mask = uiState.danmakuMask ?: return@LaunchedEffect
+        val maskFinder = DanmakuMaskFinder()
 
         var lastCheckTime = -1L
 
@@ -141,12 +127,12 @@ fun VideoPlayerV3Screen(
         aid = uiState.aid,
         fromSeason = uiState.fromSeason,
         proxyArea = ProxyArea.MainLand,
-        isLooping = isLooping,
+        isLooping = playerViewModel.isLooping,
         isPlaying = videoPlayer?.isPlaying ?: false,
         videoShotCache = videoShotCache,
         uiState = uiState,
         seekerState = seekerState,
-        onPlay = { videoPlayer?.start() },
+        onPlay = { playerViewModel.resumePlayback() },
         onPause = {
             videoPlayer?.pause()
             playerViewModel.trySendHeartbeat()
@@ -176,9 +162,7 @@ fun VideoPlayerV3Screen(
         onCancelPlayNext = {
             playerViewModel.cancelPlayNext()
         },
-        onToggleLoop = {
-            isLooping = !isLooping
-        },
+        onToggleLoop = { playerViewModel.toggleLoop() },
         onToggleSubtitle = {
             playerViewModel.toggleSubtitle()
         },
