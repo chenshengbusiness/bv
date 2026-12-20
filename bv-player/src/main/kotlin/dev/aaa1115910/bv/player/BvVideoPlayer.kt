@@ -1,6 +1,9 @@
 package dev.aaa1115910.bv.player
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -52,6 +55,7 @@ fun BvVideoPlayer(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         player = videoPlayer.mPlayer
+                        videoPlayer.outputSurface = videoSurfaceView as? android.view.SurfaceView
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
                         useController = false
                         setKeepContentOnPlayerReset(false)
@@ -63,12 +67,16 @@ fun BvVideoPlayer(
                     playerView.player = videoPlayer.mPlayer
                 },
                 onRelease = { playerView ->
+                    if (videoPlayer.outputSurface === playerView.videoSurfaceView) videoPlayer.outputSurface = null
                     playerView.player = null
                 }
             )
 
             // 新媒体立即盖黑，不使用会在重置时短暂露出旧帧的进出场动画。
-            if (!isFirstFrameRendered) {
+            val frame = videoPlayer.countdownFrame
+            if (frame != null) {
+                Image(frame.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            } else if (!isFirstFrameRendered || videoPlayer.hidePreload) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

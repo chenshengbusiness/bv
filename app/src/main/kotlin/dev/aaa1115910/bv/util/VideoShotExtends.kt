@@ -2,6 +2,10 @@ package dev.aaa1115910.bv.util
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import dev.aaa1115910.bv.player.hasPictureContent
+import kotlinx.coroutines.withContext
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -12,6 +16,44 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import java.util.concurrent.ConcurrentHashMap
+
+// Keep only the last sprite sheet across the transition. No extra download or video decoder.
+fun VideoShot.tailPreview(): (suspend () -> Bitmap?)? {
+    val columns = imageCountX
+    val rows = imageCountY
+    if (columns <= 0 || rows <= 0 || times.isEmpty()) return null
+    val cells = columns * rows
+    val last = times.lastIndex
+    val data = images.getOrNull(last / cells) ?: return null
+    val end = last % cells
+    return {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val decoder = BitmapRegionDecoder.newInstance(data, 0, data.size, false)
+                    ?: return@runCatching null
+                try {
+                    val w = decoder.width / columns
+                    val h = decoder.height / rows
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = 1
+                        while (maxOf(w, h) / inSampleSize > 512) inSampleSize *= 2
+                    }
+                    for (index in end downTo (end - 4).coerceAtLeast(0)) {
+                        val x = index % columns * w
+                        val y = index / columns * h
+                        val frame = decoder.decodeRegion(Rect(x, y, x + w, y + h), options) ?: continue
+                        if (frame.hasPictureContent()) return@runCatching frame
+                        frame.recycle()
+                    }
+                    null
+                } finally {
+                    decoder.recycle()
+                }
+            }.getOrNull()
+        }
+    }
+}
 
 suspend fun VideoShot.getSpriteFrame(time: Int, cache: VideoShotImageCache): SpriteFrame {
     val index = findClosestValueIndex(times, time.toUShort())

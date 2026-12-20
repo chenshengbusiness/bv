@@ -625,6 +625,11 @@ fun VideoPlayerController(
                 seconds = playNextCountdown,
                 onCancel = { cancelPlayNextAndExit() }
             )
+            if (preparingNext && uiState.nextVideoTitle.isNotBlank()) {
+                Box(Modifier.align(Alignment.BottomStart).padding(bottom = 80.dp)) {
+                    NextVideoPreview(uiState.nextVideoTitle, uiState.nextVideoCover)
+                }
+            }
             return@Box
         }
         if (BuildConfig.DEBUG) {
@@ -799,7 +804,7 @@ fun PlayNextCountdownOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black.copy(alpha = 0.45f)),
         contentAlignment = Alignment.Center
     ) {
         Text(

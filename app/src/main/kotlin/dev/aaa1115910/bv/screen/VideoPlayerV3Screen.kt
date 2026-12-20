@@ -266,10 +266,6 @@ fun VideoPlayerV3Screen(
                     isPersistentSeek = true
                 )
             }
-            // 下一条可在底层预渲染首帧；直到 VM 放行开播前始终遮住视频和弹幕。
-            if (showPlayNextOverlay) {
-                Box(Modifier.fillMaxSize().background(Color.Black))
-            }
         }
     }
 }

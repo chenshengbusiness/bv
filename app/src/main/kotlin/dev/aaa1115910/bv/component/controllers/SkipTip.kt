@@ -15,11 +15,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
@@ -32,7 +30,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Icon
@@ -84,32 +81,28 @@ fun SkipTips(
 }
 
 @Composable
-private fun NextVideoPreview(
+internal fun NextVideoPreview(
     title: String,
     coverUrl: String?,
 ) {
-    Column(
-        modifier = Modifier
-            .width(160.dp)
-            .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
-            .background(Color.Black.copy(alpha = 0.6f))
-    ) {
-        AsyncImage(
+    Column {
+        if (!coverUrl.isNullOrBlank()) AsyncImage(
             model = coverUrl,
             contentDescription = null,
             modifier = Modifier
                 .size(width = 160.dp, height = 90.dp)
+                .clip(RoundedCornerShape(topEnd = 10.dp))
                 .background(Color.DarkGray),
             contentScale = ContentScale.Crop
         )
         Text(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            modifier = Modifier
+                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(bottomEnd = 10.dp))
+                .padding(vertical = 4.dp),
             text = title,
             textAlign = TextAlign.Left,
             style = MaterialTheme.typography.titleSmall,
-            color = Color.White,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
+            color = Color.White
         )
     }
 }

@@ -7,6 +7,31 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class PlaybackStreamSelectorTest {
+    @Test
+    fun stalledStartupRetriesOnceThenStops() {
+        val stall = StartupStall()
+        repeat(11) { assertEquals(StartupStall.Action.Wait, stall.sample(0)) }
+        assertEquals(StartupStall.Action.Retry, stall.sample(0))
+        repeat(11) { assertEquals(StartupStall.Action.Wait, stall.sample(0)) }
+        assertEquals(StartupStall.Action.Timeout, stall.sample(0))
+    }
+
+    @Test
+    fun progressingStartupKeepsItsConnection() {
+        val stall = StartupStall()
+        repeat(10) { index ->
+            repeat(11) { assertEquals(StartupStall.Action.Wait, stall.sample(index * 100L)) }
+        }
+    }
+
+    @Test
+    fun retryPrefersAnotherHostAndHandlesMissingBackups() {
+        val url = "https://a.invalid/video"
+        val backup = "https://b.invalid/video"
+        assertEquals(backup, alternateStreamUrl(url, listOf("", url, "$url?other", backup)))
+        assertEquals(url, alternateStreamUrl(url, listOf("", url)))
+    }
+
     private fun video(quality: Int, codec: VideoCodec = VideoCodec.AVC) = DashVideo(
         quality, "https://example.invalid/$quality/${codec.name}", 1000, codec.codecId,
         1920, 1080, "30000/1001", emptyList(), codec.prefix

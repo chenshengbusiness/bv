@@ -100,7 +100,7 @@ object Prefs {
     var enableProxy by pref(PrefKeys.prefEnableProxyKey, false)
     var proxyHttpServer by pref(PrefKeys.prefProxyHttpServerKey, "")
     var proxyGRPCServer by pref(PrefKeys.prefProxyGRPCServerKey, "")
-    var preferOfficialCdn by pref(PrefKeys.prefPreferOfficialCdn, false)
+    var preferOfficialCdn by pref(PrefKeys.prefPreferOfficialCdn, true)
 
     // =========================================================================
     // 播放器 - 视频
@@ -214,7 +214,7 @@ object Prefs {
     var enableTunneling by pref(PrefKeys.prefEnableTunnelingKey, true)
     var enableMediaCodecHighPriority by pref(PrefKeys.prefEnableMediaCodecHighPriorityKey, false)
     var enableSmartGcBeforePlay by pref(PrefKeys.prefEnableSmartGcBeforePlayKey, false)
-    var enableSmartHighestQuality by pref(PrefKeys.prefEnableSmartHighestQualityKey, true)
+    var enableSmartHighestQuality by pref(PrefKeys.prefEnableSmartHighestQualityKey, false)
 
     // =========================================================================
     // 应用界面

@@ -22,6 +22,13 @@ abstract class AbstractVideoPlayer {
     /** Prepare a next item without starting playback, with a bounded prebuffer. */
     abstract fun prepareForNext()
 
+    open suspend fun sampleTailFrame() {}
+
+    open suspend fun resetForNext(fallback: suspend () -> android.graphics.Bitmap?) = reset()
+
+    open val stalledAtStartup: Boolean get() = false
+    open val bufferedDurationMs: Long get() = 0L
+
     abstract val isReady: Boolean
 
     /** 播放 */

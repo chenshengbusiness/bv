@@ -1,6 +1,15 @@
 package dev.aaa1115910.bv.player.impl.exo
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import android.view.SurfaceView
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -13,9 +22,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.LoadControl
-import dev.aaa1115910.bv.player.PreparationBufferBudget
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
@@ -23,6 +29,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import dev.aaa1115910.bv.player.AbstractVideoPlayer
+import dev.aaa1115910.bv.player.hasPictureContent
 import dev.aaa1115910.bv.player.OkHttpUtil
 import dev.aaa1115910.bv.player.VideoPlayerOptions
 import dev.aaa1115910.bv.player.formatMinSec
@@ -34,8 +41,64 @@ class ExoMediaPlayer(
 ) : AbstractVideoPlayer(), Player.Listener {
     var mPlayer: ExoPlayer? = null
     protected var mMediaSource: MediaSource? = null
-    @Volatile private var preparingOnly = false
-    private val preparationBudget = PreparationBufferBudget()
+    private val loadControl = PlaybackLoadControl(options.enableDynamicLoadControl)
+    internal var outputSurface: SurfaceView? = null
+    internal var countdownFrame by mutableStateOf<Bitmap?>(null)
+        private set
+    internal var hidePreload by mutableStateOf(false)
+        private set
+
+    override val stalledAtStartup: Boolean
+        get() = mPlayer?.let { it.playWhenReady && it.playbackState == Player.STATE_BUFFERING } == true
+    override val bufferedDurationMs: Long get() = mPlayer?.totalBufferedDuration ?: 0L
+
+    private var lastPicture: Bitmap? = null
+    private var scratch: Bitmap? = null
+    private var sourceId = 0L
+
+    private fun clearTail() {
+        sourceId++
+        lastPicture = null
+        scratch = null
+    }
+
+    override suspend fun sampleTailFrame() {
+        val source = sourceId
+        val view = outputSurface
+        val frame = if (Build.VERSION.SDK_INT >= 24 && firstFrameRendered &&
+            view != null && view.holder.surface.isValid && view.width > 0 && view.height > 0
+        ) {
+            withTimeoutOrNull<Bitmap?>(200L) {
+                suspendCancellableCoroutine { continuation ->
+                    // Never reuse a destination while PixelCopy may still be writing to it.
+                    val bitmap = scratch ?: Bitmap.createBitmap(512, 288, Bitmap.Config.ARGB_8888)
+                    scratch = null
+                    try {
+                        PixelCopy.request(view, bitmap, { result ->
+                            continuation.resume(bitmap.takeIf { result == PixelCopy.SUCCESS })
+                        }, Handler(Looper.getMainLooper()))
+                    } catch (_: IllegalArgumentException) {
+                        continuation.resume(null)
+                    }
+                }
+            }
+        } else null
+        if (source != sourceId || frame == null) return
+        if (frame.hasPictureContent()) {
+            scratch = lastPicture
+            lastPicture = frame
+        } else {
+            scratch = frame
+        }
+    }
+
+    override suspend fun resetForNext(fallback: suspend () -> Bitmap?) {
+        sampleTailFrame()
+        val frame = lastPicture ?: fallback()
+        reset()
+        countdownFrame = frame
+        hidePreload = true
+    }
     var firstFrameRendered by mutableStateOf(false)
         private set
 
@@ -86,34 +149,6 @@ class ExoMediaPlayer(
             )
         }
 
-        val normalLoadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                if (options.enableDynamicLoadControl) 15_000 else DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                if (options.enableDynamicLoadControl) 45_000 else DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-                2_500,
-                5_000
-            )
-            .setTargetBufferBytes(24 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(0, false)
-            .build()
-        val loadControl = object : LoadControl by normalLoadControl {
-            override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-                return preparationBudget.canLoad(
-                    preparingOnly, parameters.bufferedDurationUs,
-                    normalLoadControl.allocator.totalBytesAllocated
-                ) && normalLoadControl.shouldContinueLoading(parameters)
-            }
-
-            override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-                return normalLoadControl.shouldStartPlayback(parameters) ||
-                    preparationBudget.readyAtLimit(
-                        preparingOnly, parameters.bufferedDurationUs,
-                        normalLoadControl.allocator.totalBytesAllocated
-                    )
-            }
-        }
-
         mPlayer = ExoPlayer
             .Builder(context)
             .setRenderersFactory(renderersFactory)
@@ -161,8 +196,9 @@ class ExoMediaPlayer(
     }
 
     private fun prepareSource(preload: Boolean) {
+        clearTail()
         firstFrameRendered = false
-        preparingOnly = preload
+        loadControl.preparingOnly = preload
         mPlayer?.playWhenReady = false
         mPlayer?.setMediaSource(requireNotNull(mMediaSource))
         mPlayer?.prepare()
@@ -172,7 +208,9 @@ class ExoMediaPlayer(
         get() = mPlayer?.playbackState == Player.STATE_READY
 
     override fun start() {
-        preparingOnly = false
+        countdownFrame = null
+        hidePreload = false
+        loadControl.preparingOnly = false
         mPlayer?.play()
     }
 
@@ -185,8 +223,11 @@ class ExoMediaPlayer(
     }
 
     override fun reset() {
+        clearTail()
+        countdownFrame = null
+        hidePreload = false
         firstFrameRendered = false
-        preparingOnly = false
+        loadControl.preparingOnly = false
         mPlayer?.playWhenReady = false
         mPlayer?.stop()
         mPlayer?.clearMediaItems()
@@ -197,11 +238,15 @@ class ExoMediaPlayer(
         get() = mPlayer?.isPlaying == true
 
     override fun seekTo(time: Long) {
+        clearTail()
         mPlayer?.seekTo(time)
     }
 
     override fun release() {
-        preparingOnly = false
+        clearTail()
+        countdownFrame = null
+        outputSurface = null
+        loadControl.preparingOnly = false
         mMediaSource = null
         mPlayer?.removeListener(this)
         mPlayer?.release()

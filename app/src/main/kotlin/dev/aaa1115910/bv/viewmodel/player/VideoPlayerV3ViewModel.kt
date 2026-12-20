@@ -62,6 +62,7 @@ import dev.aaa1115910.bv.ui.state.SubtitleState
 import dev.aaa1115910.bv.ui.state.acceptsResourcesFrom
 import dev.aaa1115910.bv.ui.state.canChangeMediaProfile
 import dev.aaa1115910.bv.util.Prefs
+import dev.aaa1115910.bv.util.tailPreview
 import dev.aaa1115910.bv.util.PlaybackDiagnostics
 import dev.aaa1115910.bv.util.fException
 import dev.aaa1115910.bv.util.fInfo
@@ -143,16 +144,20 @@ class VideoPlayerV3ViewModel(
     private var transitionDone: CompletableDeferred<Unit>? = null
     private var candidateJob: Deferred<VerifiedNext?>? = null
     private var previewJob: Job? = null
+    private var tailSampleJob: Job? = null
+    private var lastTailSecond = -1L
     private var lastPreviewCheckMs = 0L
     private var candidateKey: CandidateKey? = null
     private var candidateCreatedAt = 0L
     // False while a source is only being prepared: its progress is not watch history.
     private var hasStartedCurrentSource = false
+    private var startupJob: Job? = null
     private var hostPaused = false
     private var pendingCountdownMs: Long? = null
 
     private val videoPlayerListener = object : VideoPlayerListener {
         override fun onError(error: Exception) {
+            startupJob?.cancel()
             logger.info { "onError: $error" }
             PlaybackDiagnostics.recordError(error.stackTraceToString())
             if (_uiState.value.preparingNext) {
@@ -170,6 +175,7 @@ class VideoPlayerV3ViewModel(
         }
 
         override fun onReady() {
+            startupJob?.cancel()
             logger.info { "onReady" }
             PlaybackDiagnostics.recordEvent("ready", playerSnapshot())
             if (_uiState.value.preparingNext) {
@@ -177,7 +183,7 @@ class VideoPlayerV3ViewModel(
                 tryStartPreparedNext()
                 return
             }
-            _uiState.update { it.copy(playerState = PlayerState.Ready) }
+            _uiState.update { it.copy(playerState = PlayerState.Ready, isBuffering = false) }
 
             updatePlaySpeed(forceUpdate = true)
             startSeekerUpdater()
@@ -364,6 +370,7 @@ class VideoPlayerV3ViewModel(
     fun onHostPaused() {
         if (hostPaused || videoPlayer == null) return
         hostPaused = true
+        startupJob?.cancel()
         // 离开倒计时只记录剩余时间，不保留下一条的媒体源和账号授权结果。
         val remaining = nextGate.remainingDelayMs(SystemClock.elapsedRealtime())
         cancelPlayNext()
@@ -385,6 +392,11 @@ class VideoPlayerV3ViewModel(
     }
 
     private fun cancelSourceJobs() {
+        tailSampleJob?.cancel()
+        tailSampleJob = null
+        lastTailSecond = -1L
+        startupJob?.cancel()
+        startupJob = null
         loadVideoJob?.cancel()
         loadVideoJob = null
         detailJob?.cancel()
@@ -629,12 +641,17 @@ class VideoPlayerV3ViewModel(
         if (hostPaused || isLooping || _uiState.value.preparingNext || !player.isPlaying || player.duration <= 0 ||
             player.duration - player.currentPosition !in 1..10_000
         ) return
-        val now = SystemClock.elapsedRealtime()
-        if (previewJob?.isActive == true || (previewJob != null && now - lastPreviewCheckMs < 1_000)) return
-        lastPreviewCheckMs = now
         if (!videoInfoRepository.isTodayUpdatePlayMode &&
             Prefs.actionAfterPlay !in listOf(ActionAfterPlayItems.PlayNext, ActionAfterPlayItems.PlayRelated)
         ) return
+        val second = (player.duration - player.currentPosition - 1) / 1000
+        if (second != lastTailSecond && tailSampleJob?.isActive != true) {
+            lastTailSecond = second
+            tailSampleJob = viewModelScope.launch { player.sampleTailFrame() }
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (previewJob?.isActive == true || (previewJob != null && now - lastPreviewCheckMs < 1_000)) return
+        lastPreviewCheckMs = now
         val previous = candidateJob
         val request = nextCandidateRequest()
         if (previous === request && previewJob != null) return
@@ -1054,7 +1071,13 @@ class VideoPlayerV3ViewModel(
         }
         PlaybackDiagnostics.recordMediaResolved(_uiState.value, videoUrl, audioUrl)
 
-        return MediaUrls(videoUrl, audioUrl)
+        // Keep proxy routing intact. Only use alternatives from the selected DASH tracks.
+        val proxy = Prefs.enableProxy && state.proxyArea != ProxyArea.MainLand
+        return MediaUrls(
+            videoUrl, audioUrl,
+            if (proxy) videoUrl else alternateStreamUrl(videoUrl, videoUrls.filterNotNull()),
+            if (proxy) audioUrl else audioUrl?.let { alternateStreamUrl(it, audioUrls) }
+        )
     }
 
     fun resumePlayback() {
@@ -1069,9 +1092,41 @@ class VideoPlayerV3ViewModel(
 
         logger.info { "Execute playback -> Video: ${mediaUrls.videoUrl}, Audio: ${mediaUrls.audioUrl}" }
         PlaybackDiagnostics.recordEvent("prepare")
+        startupJob?.cancel()
         player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
         player.prepare()
         resumePlayback()
+        if (hostPaused || player.isReady) return
+        startupJob = viewModelScope.launch {
+            val stall = StartupStall()
+            while (isActive) {
+                delay(1_000)
+                if (hostPaused || player !== videoPlayer || _uiState.value.preparingNext ||
+                    hasStartedCurrentSource || !player.stalledAtStartup
+                ) return@launch
+                when (stall.sample(player.bufferedDurationMs)) {
+                    StartupStall.Action.Wait -> continue
+                    StartupStall.Action.Retry -> {
+                        val changed = mediaUrls.retryVideo != mediaUrls.videoUrl ||
+                            mediaUrls.retryAudio != mediaUrls.audioUrl
+                        PlaybackDiagnostics.recordEvent("startup_retry", "alternate=$changed")
+                        player.playUrl(mediaUrls.retryVideo, mediaUrls.retryAudio)
+                        player.prepare()
+                        resumePlayback()
+                    }
+                    StartupStall.Action.Timeout -> {
+                        PlaybackDiagnostics.recordEvent("startup_timeout", playerSnapshot())
+                        player.reset()
+                        _uiState.update {
+                            it.copy(isBuffering = false, playerState = PlayerState.Error(
+                                "播放缓冲超时，已重试一次。请检查网络或降低默认画质后重试。"
+                            ))
+                        }
+                        return@launch
+                    }
+                }
+            }
+        }
     }
 
     fun onFirstFrameRendered(width: Int, height: Int) {
@@ -1478,6 +1533,7 @@ class VideoPlayerV3ViewModel(
         nextTicket = nextGate.begin(SystemClock.elapsedRealtime(), delayMs)
         val ticket = nextTicket
         transitionDone = CompletableDeferred()
+        val fallback = _uiState.value.videoShot?.tailPreview()
         _uiState.update {
             it.copy(preparingNext = true, playNextCountdown = nextGate.remainingSeconds(SystemClock.elapsedRealtime()),
                 showNextVideoPreview = false, showSkipToNextEp = false, showBackToStart = false,
@@ -1488,7 +1544,7 @@ class VideoPlayerV3ViewModel(
         previewJob = null
         // 取消旧资源任务后直接准备新媒体，不让旧缩略图或弹幕请求占用倒计时。
         cancelSourceJobs()
-        videoPlayer?.reset()
+        videoPlayer?.pause()
         releaseDanmakuPlayer()
         playNextCountdownJob = viewModelScope.launch {
             launch {
@@ -1504,6 +1560,13 @@ class VideoPlayerV3ViewModel(
             }
             try {
                 withTimeout(40_000) {
+                    var frameSource = "surface"
+                    videoPlayer?.resetForNext {
+                        val preview = fallback?.invoke()
+                        frameSource = if (preview == null) "none" else "thumbnail"
+                        preview
+                    }
+                    PlaybackDiagnostics.recordEvent("countdown_frame", frameSource)
                     val next = request.await()
                     if (!nextGate.isCurrent(ticket)) return@withTimeout
                     if (next == null) {
@@ -1517,7 +1580,7 @@ class VideoPlayerV3ViewModel(
                     val urls = resolveMediaUrls(config.qn, config.codec, config.audio)
                         ?: error("视频源解析失败")
                     _uiState.update {
-                        it.copy(nextVideoTitle = next.video.title, nextVideoCover = null,
+                        it.copy(nextVideoTitle = next.video.title, nextVideoCover = next.video.cover,
                             mediaGeneration = it.mediaGeneration + 1)
                     }
                     preparedNext = PreparedNext(next, key)
@@ -1770,7 +1833,9 @@ class VideoPlayerV3ViewModel(
 
     private data class MediaUrls(
         val videoUrl: String,
-        val audioUrl: String?
+        val audioUrl: String?,
+        val retryVideo: String,
+        val retryAudio: String?
     )
 }
 
